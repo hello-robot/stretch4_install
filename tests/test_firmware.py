@@ -315,3 +315,135 @@ def test_devices_match_stretch4_body() -> None:
     except Exception as e:
         pytest.skip(f'robot params unavailable: {e}')
     assert set(names) <= set(DEVICES)
+
+
+TAG = 'v2026.12.9_1'
+REPO = '/home/robot/repos/stretch_firmware_ii'
+SOURCE_VERSIONS = {'hello_pimu2': 'hello-pimu2.v0.1.13p13', 'hello_stepper2': 'hello-stepper2.v0.1.8p8',
+                   'hello_esp': 'hello-esp.v0.2.0p1', 'hello_pixart_j3': 'hello-pixart-j3.v0.1.0p1'}
+
+
+def run_tag_check(installed: FakeInstalled, clone: bool = True, local_tag: bool = True,
+                  remote: tuple[bool, str] = (True, 'tagsha')):
+    """
+    Run the firmware check with a tag.
+
+    Args:
+        installed: The installed firmware.
+        clone: Whether ~/repos/stretch_firmware_ii is a clone.
+        local_tag: Whether the clone already has the tag.
+        remote: What looking the tag up on the clone's remote returns.
+
+    Returns:
+        A tuple of the updater and its check result.
+    """
+    def git(repo: str, *cmd: str) -> tuple[bool, str]:
+        if cmd[:2] == ('rev-parse', '--git-dir'):
+            return clone, '.git'
+        if cmd[:2] == ('rev-parse', '--verify'):
+            return local_tag, 'tagsha' if local_tag else ''
+        if cmd[:2] == ('remote', 'get-url'):
+            return True, 'git@github.com:hello-robot/stretch_firmware_ii.git'
+        raise AssertionError(cmd)
+
+    updater = FirmwareUpdater()
+    updater.tag = TAG
+    with mock.patch.object(firmware, 'firmware_repo_dir', return_value=REPO), \
+            mock.patch.object(firmware.gitutil, 'git', side_effect=git), \
+            mock.patch.object(firmware, 'remote_tag_sha', return_value=remote), \
+            mock.patch.object(firmware, 'source_firmware_version',
+                              side_effect=lambda repo, ref, sketch: SOURCE_VERSIONS[sketch]), \
+            mock.patch.object(firmware, 'robot_hardware_present', return_value=True), \
+            mock.patch.object(firmware, 'read_installed', return_value=(installed, None)), \
+            mock.patch.dict(sys.modules, fake_recommended({'hello-power-periph': 'hello-pimu2.v0.1.40p13'})):
+        return updater, updater.check()
+
+
+def test_tag_without_clone_is_ignored() -> None:
+    """
+    Without a stretch_firmware_ii clone, the tag is ignored with a warning, and the release binaries
+    are checked and flashed as usual.
+
+    Returns:
+        None.
+    """
+    updater, result = run_tag_check(FakeInstalled({'hello-power-periph': 'hello-pimu2.v0.1.13p13'}), clone=False)
+    assert any('ignored' in w and TAG in w for w in result.warnings)
+    pimu = next(i for i in result.items if i.key == 'hello-power-periph')
+    assert pimu.available == 'hello-pimu2.v0.1.40p13'
+    with mock.patch('shutil.which', return_value='/usr/bin/REx_firmware_updater'), \
+            mock.patch.object(firmware, 'run_command', return_value=True) as run:
+        assert updater.apply([pimu], print)
+    assert run.call_args.args[0][0] == '/usr/bin/REx_firmware_updater'
+
+
+def test_tag_check_compares_with_the_source() -> None:
+    """
+    With a clone that has the tag, each board is compared with the version its sketch has at the tag.
+
+    Returns:
+        None.
+    """
+    installed = FakeInstalled({'hello-power-periph': 'hello_pimu2_v0.1.13p13',
+                               'hello-motor-lift': 'hello-stepper2.v0.1.7p8',
+                               'hello-esp32': None})
+    _, result = run_tag_check(installed)
+    items = {i.key: i for i in result.items}
+    assert set(items) == set(DEVICES)
+    assert items['hello-power-periph'].status == STATUS_OK
+    assert (items['hello-motor-lift'].status, items['hello-motor-lift'].action) == (STATUS_UPDATE, 'Flash')
+    assert items['hello-motor-lift'].available == f'hello-stepper2.v0.1.8p8 ({TAG})'
+    assert items['hello-esp32'].status == STATUS_UPDATE      # Unknown version: flash to be sure
+    assert items['hello-motor-arm'].status == STATUS_ERROR   # Not found
+
+
+def test_tag_not_fetched_is_looked_up_on_the_remote() -> None:
+    """
+    A tag the clone doesn't have yet is looked up on its remote; the boards are flashed without a
+    known version. A missing tag or unreachable remote fails the check.
+
+    Returns:
+        None.
+    """
+    installed = FakeInstalled({'hello-power-periph': 'hello_pimu2_v0.1.13p13'})
+    _, result = run_tag_check(installed, local_tag=False)
+    pimu = next(i for i in result.items if i.key == 'hello-power-periph')
+    assert (pimu.status, pimu.available) == (STATUS_UPDATE, TAG)
+    assert 'read when flashing' in pimu.detail
+
+    for remote in ((True, ''), (False, '')):
+        _, result = run_tag_check(installed, local_tag=False, remote=remote)
+        assert not result.items and result.exit_code() == EXIT_FAILED
+
+
+def test_tag_apply_flashes_from_the_source() -> None:
+    """
+    With a clone, flashing runs firmware_source in its own process, in a terminal.
+
+    Returns:
+        None.
+    """
+    updater, result = run_tag_check(FakeInstalled({'hello-motor-lift': 'hello-stepper2.v0.1.7p8'}))
+    items = [i for i in result.pending()]
+    assert any('compile_and_upload.py' in n for n in updater.install_notes(items))
+    with mock.patch.object(firmware, 'run_command', return_value=True) as run:
+        assert updater.apply(items, print)
+    assert run.call_args.args[0] == [sys.executable, '-m', 'stretch4_install.updaters.firmware_source',
+                                     '--repo', REPO, '--tag', TAG, 'hello-motor-lift']
+    assert run.call_args.kwargs['interactive']
+
+
+def test_source_firmware_version() -> None:
+    """
+    A sketch's version is read from FIRMWARE_VERSION_HR in its Common.h at the given ref.
+
+    Returns:
+        None.
+    """
+    common_h = '#define FIRMWARE_VERSION "x"\n#define FIRMWARE_VERSION_HR "hello-pimu2.v0.1.13p13"\n'
+    with mock.patch.object(firmware.gitutil, 'git', return_value=(True, common_h)) as git:
+        assert firmware.source_firmware_version(REPO, TAG, 'hello_pimu2') == 'hello-pimu2.v0.1.13p13'
+    assert git.call_args.args == (REPO, 'show', f'{TAG}:arduino/hello_pimu2/Common.h')
+    with mock.patch.object(firmware.gitutil, 'git', return_value=(False, '')):
+        assert firmware.source_firmware_version(REPO, TAG, 'hello_pimu2') is None
+    assert set(firmware.SKETCHES) == set(DEVICES)

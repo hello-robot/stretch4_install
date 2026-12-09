@@ -209,3 +209,31 @@ def test_no_third_party_imports() -> None:
             m = re.match(r'(?:from|import) (\w+)', line)
             if m:
                 assert m.group(1) in allowed, f'{path.name}: {line}'
+
+
+@pytest.mark.parametrize('module', ['stretch4_install.factory.REx_create_git_release',
+                                    'stretch4_install.updaters.firmware_source'])
+def test_module_tools_run(module: str) -> None:
+    """
+    The tools run with python3 -m (they aren't console scripts) and show their help.
+
+    Args:
+        module: The module to run.
+
+    Returns:
+        None.
+    """
+    res = subprocess.run([sys.executable, '-m', module, '--help'], capture_output=True, text=True, timeout=30,
+                         cwd=REPO_ROOT, stdin=subprocess.DEVNULL)
+    assert res.returncode == 0, res.stderr
+    assert module in res.stdout
+
+
+def test_wheel_excludes_bytecode() -> None:
+    """
+    factory/ is importable, so the package-data globs would ship its __pycache__ without the exclusion.
+
+    Returns:
+        None.
+    """
+    assert '*.pyc' in load_pyproject()['tool']['setuptools']['exclude-package-data']['stretch4_install']

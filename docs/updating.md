@@ -8,7 +8,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 | `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it |
 | `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
-| `stretch_update` | All of the above. Opens a GUI unless `--check` or `--auto_install` is given |
+| `stretch_update` | All of the above. Opens a GUI unless `--check`, `--auto_install`, `--tag` or `--list-tags` is given |
 
 Install or update the tools with:
 
@@ -44,6 +44,26 @@ stretch_update_services --auto_install --yes
 `stretch_update --auto_install` runs the tools in this order: Python packages first, since a newer `stretch4_body` may recommend newer firmware; the ROS workspace before the services, since the zenoh router runs from it; and firmware last.
 
 Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
+
+## Installing a release
+
+A release is a git tag, e.g. `v2026.12.9_1` (the date, then the day's revision), on every repo the tools install from. Releases pin a robot to a known set of versions, e.g. for testing a staging environment. List them, newest first, and install one with:
+
+```bash
+stretch_update --list-tags
+stretch_update --tag v2026.12.9_1           # add --yes to install without asking
+```
+
+This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also takes `--tag` on its own, with `--check` or `--auto_install`.
+
+| Part | With `--tag` |
+|---|---|
+| Python packages | The core `hello-robot-stretch4-*` packages, `hello-robot-stretch4-install` included, are built from the tag on GitHub rather than installed from PyPI. `stretch4_body` and `stretch4_pyhesai_wrapper` are compiled, which takes a while. Editable installs are left alone, and `~/repos` isn't changed |
+| ROS 2 workspace | Each hello-robot repo in the `.repos` file is checked out at the tag, then the workspace is rebuilt. Third-party repos stay on their `.repos` branch |
+| Services | Installed from the scripts of the tagged `hello-robot-stretch4-install`, which the Python packages step installs first |
+| Firmware | Built from the tag of `~/repos/stretch_firmware_ii` with its `compile_and_upload.py`, then each board is verified and each stepper gets its calibration written back to flash, as `REx_firmware_updater` does. `stretch_firmware_ii` is private: without a clone in `~/repos`, the tag is ignored for firmware and the latest release binaries are used, with a warning |
+
+To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, and repos at a release tag are checked out on their `.repos` branch again.
 
 ## Power configuration and power board firmware
 

@@ -10,10 +10,12 @@ Thank you for considering contributing to this repository. Stretch Install house
  * `stretch4_install/` - the Python package
    * `cli.py` - the console scripts (`stretch_install_new_*`, `stretch_update`, `stretch_update_*`)
    * `gui.py` - the `stretch_update` GUI
-   * `updaters/` - one module per `stretch_update_*` tool, sharing `base.py` for the `--check` / `--auto_install` / `--yes` command line
+   * `updaters/` - one module per `stretch_update_*` tool, sharing `base.py` for the `--check` / `--auto_install` / `--yes` / `--tag` command line
+   * `releases.py` - release tags (`vYYYY.M.D_N`), shared by `stretch_update --tag` and `REx_create_git_release`
    * `scripts/stretch_install_new_*.sh` - the high level install scripts
    * `factory/` - subscripts and assets not meant to be run by the user. Shipped inside the package, so scripts locate them relative to themselves rather than in `~/stretch4_install`
      * `stretch_copy_calibration.sh` - copies a user's calibration data to another user
+     * `REx_create_git_release.py` - creates and removes releases (see [Creating a release](#creating-a-release))
      * `24.04/` - subscripts and assets specific to performing a Ubuntu 24.04 software install
        * `stretch_initial_setup.sh` - a bunch of checks and initial setup that are run before performing a robot install
        * `stretch_install_*.sh` - helper scripts that install a specific set of packages
@@ -47,6 +49,20 @@ multipass shell <container-name>
 ```
 
 Other helpful multipass subcommand include `transfer`, which allows you to transfer files to the container, and `delete`, which allows you to delete the container. See the [multipass docs](https://multipass.run/docs) for more details.
+
+## Creating a release
+
+A release tags the head of the default branch of every repo the `stretch_update_*` tools install from: the core Python packages' repos, the hello-robot repos in the ROS 2 `.repos` file, `stretch_firmware_ii`, and `stretch4_install`. Robots install one with `stretch_update --tag` (see [Updating](./updating.md#installing-a-release)).
+
+`REx_create_git_release` isn't installed on the PATH. Run it with `gh` logged in to an account that can push to those repos:
+
+```bash
+python3 -m stretch4_install.factory.REx_create_git_release --dry-run        # show the repos, commits and tag
+python3 -m stretch4_install.factory.REx_create_git_release                  # tag them, after asking
+python3 -m stretch4_install.factory.REx_create_git_release --remove v2026.12.9_1
+```
+
+The tag is today's date with the next free revision, e.g. `v2026.12.9_2` for the day's second release. If any repo can't be tagged, the tags already created are removed. `stretch4_install` is tagged last and untagged first, since `stretch_update --list-tags` lists its tags. Third-party repos in the `.repos` file aren't tagged.
 
 ## Filing a Pull Request
 

@@ -7,7 +7,16 @@ from unittest import mock
 import pytest
 
 from stretch4_install.updaters import gitutil, ros_workspace
-from stretch4_install.updaters.base import EXIT_FAILED, EXIT_UP_TO_DATE, EXIT_UPDATES, STATUS_MISSING, STATUS_OK
+from stretch4_install.updaters.base import (
+    EXIT_FAILED,
+    EXIT_UP_TO_DATE,
+    EXIT_UPDATES,
+    STATUS_ERROR,
+    STATUS_INFO,
+    STATUS_MISSING,
+    STATUS_OK,
+    STATUS_UPDATE,
+)
 from stretch4_install.updaters.ros_workspace import WORKSPACE_KEY, RosWorkspaceUpdater, workspace_dir
 
 REPOS_FILE = """repositories:
@@ -184,3 +193,152 @@ def test_apply_does_not_rebuild_after_failed_pull(workspace: RosWorkspaceUpdater
     with mock.patch.object(ros_workspace, 'run_command', return_value=False) as run:
         assert not workspace.apply(items, print)
     assert not any('colcon' in ' '.join(c.args[0]) for c in run.call_args_list)
+
+
+TAG = 'v2026.12.9_1'
+
+
+def test_create_failure_is_reported(tmp_path: Path) -> None:
+    """
+    A failed workspace creation makes apply return False, with or without a tag.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    for tag in (None, TAG):
+        updater = RosWorkspaceUpdater(ws=str(tmp_path / 'ws'))
+        updater.tag = tag
+        item = updater.check().items[0]
+        with mock.patch.object(ros_workspace, 'run_command', return_value=False):
+            assert not updater.apply([item], print)
+
+
+def tag_check(workspace: RosWorkspaceUpdater, statuses: list[dict], tag_sha: tuple[bool, str], head: str):
+    """
+    Run a check against release TAG.
+
+    Args:
+        workspace: The workspace fixture.
+        statuses: The repo statuses gitutil.statuses returns.
+        tag_sha: What looking the tag up on stretch4_ros2's remote returns.
+        head: The commit every present repo has checked out.
+
+    Returns:
+        The check result.
+    """
+    workspace.tag = TAG
+    with mock.patch.object(gitutil, 'statuses', return_value=statuses), \
+            mock.patch.object(ros_workspace, 'remote_tag_sha', return_value=tag_sha) as lookup, \
+            mock.patch.object(gitutil, 'git', return_value=(True, head)):
+        result = workspace.check()
+    # Only the hello-robot repo is looked up; other_repo isn't tagged
+    assert [c.args for c in lookup.call_args_list] == [('https://github.com/hello-robot/stretch4_ros2', TAG)]
+    return result
+
+
+def test_tag_check_moves_hello_robot_repos_only(workspace: RosWorkspaceUpdater) -> None:
+    """
+    With a tag, hello-robot repos not at it are checked out; other repos, and repos the .repos file
+    doesn't list, are left as they are.
+
+    Args:
+        workspace: The workspace fixture.
+
+    Returns:
+        None.
+    """
+    statuses = [git_status('stretch4_ros2', gitutil.GIT_OK), git_status('other_repo', gitutil.GIT_OK),
+                git_status('my_package', gitutil.GIT_OK)]
+    items = {i.key: i for i in tag_check(workspace, statuses, (True, 'tagsha'), 'oldsha').items}
+    assert (items['stretch4_ros2'].status, items['stretch4_ros2'].action) == (STATUS_UPDATE, 'Checkout')
+    assert items['stretch4_ros2'].available == TAG
+    assert items['other_repo'].status == STATUS_INFO and not items['other_repo'].action
+    assert items['my_package'].status == STATUS_INFO and not items['my_package'].action
+
+    result = tag_check(workspace, statuses, (True, 'tagsha'), 'tagsha')
+    assert result.exit_code() == EXIT_UP_TO_DATE
+
+
+def test_tag_check_clones_missing_repos(workspace: RosWorkspaceUpdater) -> None:
+    """
+    A missing hello-robot repo is cloned at the tag, and a missing third-party repo at its .repos branch.
+
+    Args:
+        workspace: The workspace fixture.
+
+    Returns:
+        None.
+    """
+    items = {i.key: i for i in tag_check(workspace, [], (True, 'tagsha'), '').items}
+    assert (items['stretch4_ros2'].action, items['stretch4_ros2'].available) == ('Clone', TAG)
+    assert (items['other_repo'].action, items['other_repo'].available) == ('Clone', 'main')
+
+
+@pytest.mark.parametrize('tag_sha, complete', [((True, ''), True), ((False, ''), False)])
+def test_tag_check_without_the_tag(workspace: RosWorkspaceUpdater, tag_sha: tuple[bool, str],
+                                   complete: bool) -> None:
+    """
+    A repo without the tag, or whose remote can't be reached, is a problem rather than an update.
+
+    Args:
+        workspace: The workspace fixture.
+        tag_sha: What looking the tag up returns.
+        complete: Whether the check should still count as complete.
+
+    Returns:
+        None.
+    """
+    result = tag_check(workspace, [git_status('stretch4_ros2', gitutil.GIT_OK)], tag_sha, 'oldsha')
+    item = next(i for i in result.items if i.key == 'stretch4_ros2')
+    assert item.status == STATUS_ERROR and not item.action
+    assert result.complete == complete
+    assert result.exit_code() == EXIT_FAILED
+
+
+def test_tag_apply_fetches_checks_out_and_rebuilds(workspace: RosWorkspaceUpdater) -> None:
+    """
+    Applying a tag fetches and checks it out in each tagged repo, clones missing repos, then rebuilds.
+
+    Args:
+        workspace: The workspace fixture.
+
+    Returns:
+        None.
+    """
+    items = tag_check(workspace, [git_status('stretch4_ros2', gitutil.GIT_OK)], (True, 'tagsha'), 'oldsha').pending()
+    with mock.patch.object(ros_workspace, 'run_command', return_value=True) as run:
+        assert workspace.apply(items, print)
+    cmds = [c.args[0] for c in run.call_args_list]
+    assert cmds[0] == ['git', 'fetch', 'origin', 'tag', TAG, '--no-tags']
+    assert cmds[1] == ['git', '-c', 'advice.detachedHead=false', 'checkout', TAG]
+    assert cmds[2] == ['git', 'submodule', 'update', '--init', '--recursive']
+    assert run.call_args_list[1].kwargs['cwd'] == os.path.join(workspace.src, 'stretch4_ros2')
+    assert cmds[3] == ['git', 'clone', '--recurse-submodules', '--branch', 'main', 'https://example.com/other_repo',
+                       os.path.join(workspace.src, 'other_repo')]
+    assert 'colcon build' in cmds[4][2]
+
+
+def test_release_checkout_goes_back_to_branch(workspace: RosWorkspaceUpdater) -> None:
+    """
+    Without a tag, a repo left at a release tag is checked out on its .repos branch, pulled and rebuilt.
+
+    Args:
+        workspace: The workspace fixture.
+
+    Returns:
+        None.
+    """
+    statuses = [git_status('stretch4_ros2', gitutil.GIT_DETACHED), git_status('other_repo', gitutil.GIT_OK)]
+    with mock.patch.object(gitutil, 'statuses', return_value=statuses), \
+            mock.patch.object(ros_workspace, 'release_tag_at_head', return_value=TAG):
+        items = workspace.check().pending()
+    assert [(i.key, i.action, i.available) for i in items] == [('stretch4_ros2', 'Checkout', 'jazzy')]
+    with mock.patch.object(ros_workspace, 'run_command', return_value=True) as run:
+        assert workspace.apply(items, print)
+    cmds = [c.args[0] for c in run.call_args_list]
+    assert cmds[:3] == [['git', 'checkout', 'jazzy'], ['git', 'pull', '--ff-only'],
+                        ['git', 'submodule', 'update', '--init', '--recursive']]
+    assert 'colcon build' in cmds[3][2]

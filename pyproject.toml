@@ -35,8 +35,12 @@ requires = ["setuptools>=61.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["stretch4_install", "stretch4_install.updaters"]
+packages = ["stretch4_install", "stretch4_install.factory", "stretch4_install.updaters"]
 include-package-data = true
 
 [tool.setuptools.package-data]
 stretch4_install = ["scripts/*", "factory/*", "factory/*/*", "factory/*/*/*"]
+
+[tool.setuptools.exclude-package-data]
+# factory/ is importable (REx_create_git_release), so it gets a __pycache__ the globs above would ship
+stretch4_install = ["*.pyc"]
