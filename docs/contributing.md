@@ -21,7 +21,7 @@ Thank you for considering contributing to this repository. Stretch Install house
        * `stretch_ros*.repos` - the ROS packages that are included and compiled in the ROS workspace by the `stretch_create_*_workspace.sh` script
        * `hello_robot_*.desktop` - autostarts programs to run when the robot boots up
      * `<>.04/` - Ubuntu <>.04 software install related subscripts/assets. Similar in layout to 24.04/
- * `tests/` - unit tests for the updaters (`python3 -m pytest tests`)
+ * `tests/` - unit tests; they change nothing on the computer. Run them with `uvx --with-editable . pytest tests` (or `python3 -m pytest tests` where pytest is installed)
  * `docs/` - contains tutorials for using the scripts in this repo
 
 Once you're ready to make changes to this repo, you can [fork it on Github](https://github.com/hello-robot/stretch_docs/fork).

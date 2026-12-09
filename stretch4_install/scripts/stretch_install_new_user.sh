@@ -229,6 +229,11 @@ python3 -m pip -q install --no-warn-script-location --user --upgrade pip &>> $RE
 if $FROM_CLONE; then
     echo "Install Stretch 4 Install (stretch_update_* tools) from $REPO_ROOT"
     python3 -m pip -q install --no-warn-script-location --upgrade "$REPO_ROOT" &>> $REDIRECT_LOGFILE
+elif ! command -v stretch_update_python_packages &>/dev/null; then
+    # A user created with -u from the installed package gets a copy of the package but not
+    # its console scripts, and the copy has no pyproject.toml to install from
+    echo "Install Stretch 4 Install (stretch_update_* tools) from PyPI"
+    python3 -m pip -q install --no-warn-script-location --upgrade hello-robot-stretch4-install &>> $REDIRECT_LOGFILE
 fi
 
 echo "Install Stretch 4 Python packages"

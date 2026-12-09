@@ -1,0 +1,196 @@
+"""Tests of stretch_update_python_packages, with PyPI, GitHub and pip replaced by fakes."""
+
+import sys
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from stretch4_install.updaters import gitutil, python_packages
+from stretch4_install.updaters.base import (
+    EXIT_FAILED,
+    EXIT_UPDATES,
+    STATUS_INFO,
+    STATUS_MISSING,
+    STATUS_OPTIONAL,
+    STATUS_UPDATE,
+    UpdateItem,
+)
+from stretch4_install.updaters.python_packages import (
+    GROUP_AVAILABLE_GIT,
+    GROUP_AVAILABLE_PIP,
+    GROUP_PACKAGES,
+    GROUP_REPOS,
+    PythonPackagesUpdater,
+    is_newer,
+    normalize,
+)
+
+BODY = 'hello-robot-stretch4-body'
+URDF = 'hello-robot-stretch4-urdf'
+EXTRA = 'hello-robot-stretch4-extra'
+
+
+@pytest.mark.parametrize('candidate, installed, newer', [
+    ('2026.12.8', '2026.6.25', True),
+    ('2026.12.08', '2026.12.8', False),
+    ('2026.6.25', '2026.12.8', False),
+    ('1.0.0', '1.0.0rc1', True),
+])
+def test_is_newer(candidate: str, installed: str, newer: bool) -> None:
+    """
+    Date-based versions compare numerically, not as text.
+
+    Args:
+        candidate: The version that may be newer.
+        installed: The installed version.
+        newer: Whether candidate is newer.
+
+    Returns:
+        None.
+    """
+    assert is_newer(candidate, installed) == newer
+
+
+def test_normalize() -> None:
+    """
+    Distribution names normalize as PyPI does.
+
+    Returns:
+        None.
+    """
+    assert normalize('Hello_Robot.Stretch4--Body') == BODY
+
+
+def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None):
+    """
+    Run a check with an editable urdf, an outdated body, and two Stretch 4 repos on GitHub.
+
+    Args:
+        tmp_path: Empty folder used as ~/repos.
+        pypi: Latest PyPI version per package; missing or None means PyPI has none.
+        repos: The repo statuses gitutil.statuses returns.
+
+    Returns:
+        A tuple of the updater and its check result.
+    """
+    installed = {BODY: (BODY, '2026.1.1', None),
+                 URDF: (URDF, '2026.1.1', str(tmp_path / 'stretch4_urdf'))}
+    github = [{'name': 'stretch4_body', 'description': 'Body', 'url': 'https://example.com/body.git'},
+              {'name': 'stretch4_extra', 'description': 'Extra', 'url': 'https://example.com/extra.git'}]
+
+    def info(name: str) -> dict | None:
+        version = pypi.get(name)
+        return {'version': version, 'summary': f'{name} summary'} if version else None
+
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'github_repos', return_value=github), \
+            mock.patch.object(python_packages, 'pypi_info', side_effect=info), \
+            mock.patch.object(gitutil, 'statuses', return_value=repos or []):
+        return updater, updater.check()
+
+
+def test_check_classifies_packages(tmp_path: Path) -> None:
+    """
+    Outdated installs are updates, editable installs are left to git, missing core packages
+    are required, and other Stretch 4 packages and repos are optional.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    pypi = {name: '2026.1.1' for name in python_packages.CORE_PACKAGES}
+    pypi.update({BODY: '2026.3.1', URDF: '2026.9.9', EXTRA: '2026.2.2'})
+    _, result = run_check(tmp_path, pypi)
+    items = {(i.group, i.key): i for i in result.items}
+
+    body = items[GROUP_PACKAGES, BODY]
+    assert (body.status, body.installed, body.available) == (STATUS_UPDATE, '2026.1.1', '2026.3.1')
+    assert items[GROUP_PACKAGES, URDF].status == STATUS_INFO      # Editable: never updated from PyPI
+    missing = {k for (g, k), i in items.items() if g == GROUP_PACKAGES and i.status == STATUS_MISSING}
+    assert missing == {n for n in python_packages.CORE_PACKAGES if n not in (BODY, URDF)}
+    assert items[GROUP_AVAILABLE_PIP, EXTRA].status == STATUS_OPTIONAL
+    assert {k for g, k in items if g == GROUP_AVAILABLE_GIT} == {'clone:stretch4_body', 'clone:stretch4_extra'}
+    assert result.exit_code() == EXIT_UPDATES
+    assert {i.key for i in result.pending()} == {BODY} | missing
+
+
+def test_check_without_pypi_is_incomplete(tmp_path: Path) -> None:
+    """
+    When PyPI can't be reached, the check says so and exits 1 rather than claiming no updates.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    _, result = run_check(tmp_path, {})
+    assert not result.complete
+    assert any('PyPI' in w for w in result.warnings)
+    assert result.exit_code() == EXIT_FAILED
+
+
+def test_check_repos(tmp_path: Path) -> None:
+    """
+    Repos behind their remote get a git pull; the editable install's repo is labelled.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': True, 'status': gitutil.GIT_BEHIND, 'detail': '2 commit(s) behind origin/main', 'behind': 2}
+    (tmp_path / 'stretch4_urdf').mkdir()
+    _, result = run_check(tmp_path, {BODY: '2026.1.1'}, repos=[repo])
+    item = next(i for i in result.items if i.group == GROUP_REPOS)
+    assert (item.key, item.status, item.action) == ('repo:stretch4_urdf', STATUS_UPDATE, 'Git Pull')
+    assert f'installed as {URDF}' in item.detail and 'uncommitted changes' in item.detail
+
+
+def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
+    """
+    Packages install in a single pip run (so their pins resolve together), then repos are pulled and cloned.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc',
+            'dirty': False, 'status': gitutil.GIT_UPDATE, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {BODY: '2026.3.1', EXTRA: '2026.2.2'}, repos=[repo])
+    wanted = {BODY, EXTRA, 'repo:stretch4_urdf', 'clone:stretch4_extra'}
+    items = [i for i in result.items if i.key in wanted]
+
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply(items, print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls[0][:5] == [sys.executable, '-m', 'pip', 'install', '--upgrade']
+    assert sorted(calls[0][5:]) == sorted([BODY, EXTRA])
+    assert calls[1] == ['git', 'pull', '--ff-only']
+    assert run.call_args_list[1].kwargs['cwd'] == str(tmp_path / 'stretch4_urdf')
+    assert calls[2] == ['git', 'clone', 'https://example.com/extra.git', str(tmp_path / 'stretch4_extra')]
+    assert run.call_args_list[0].kwargs['env']['PIP_BREAK_SYSTEM_PACKAGES'] == '1'
+
+
+def test_apply_reports_failure(tmp_path: Path) -> None:
+    """
+    A failed pip install makes apply return False.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
+    item = UpdateItem(key=BODY, name=BODY, status=STATUS_UPDATE, group=GROUP_PACKAGES, action='Install')
+    with mock.patch.object(python_packages, 'run_command', return_value=False):
+        assert not updater.apply([item], print)
