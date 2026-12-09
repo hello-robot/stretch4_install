@@ -2,6 +2,7 @@
 
 import fnmatch
 import importlib
+import os
 import re
 import subprocess
 import sys
@@ -152,6 +153,30 @@ def test_new_robot_help() -> None:
                          capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
     assert res.returncode == 0
     assert 'Usage:' in res.stdout
+
+
+@pytest.mark.parametrize('args, message', [
+    (['-u'], 'Invalid option: -u'),                         # Updating is stretch_update's job
+    (['-m', 'stretch-se4', '-i', '1234'], 'Invalid option: -m'),
+    (['-H', 'stretch-re2-1234'], 'does not match required format stretch-se4-XXXX'),
+    (['-i', '12'], 'does not match required format stretch-se4-XXXX'),
+])
+def test_new_robot_rejects_bad_arguments(args: list[str], message: str) -> None:
+    """
+    stretch_install_new_robot.sh exits 1 before installing anything on removed options or non-Stretch 4 fleet IDs.
+
+    Args:
+        args: The script's arguments.
+        message: Text expected in its output.
+
+    Returns:
+        None.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in ('SETUP_FLEET_ID', 'SETUP_FLEET_NUMBER')}
+    res = subprocess.run(['bash', str(REPO_ROOT / 'stretch_install_new_robot.sh'), *args], capture_output=True,
+                         text=True, stdin=subprocess.DEVNULL, timeout=30, env=env)
+    assert res.returncode == 1
+    assert message in res.stdout + res.stderr
 
 
 def test_power_config_status_is_read_only() -> None:

@@ -12,8 +12,8 @@ echo "WARNING: Run this installation for fresh Ubuntu installs only."
 if [[ -n "$SETUP_FLEET_ID" ]]; then
     echo "Using SETUP_FLEET_ID from environment: $SETUP_FLEET_ID"
     HELLO_FLEET_ID="$SETUP_FLEET_ID"
-elif [[ -n "$SETUP_MODEL" && -n "$SETUP_FLEET_NUMBER" ]]; then
-    HELLO_FLEET_ID="${SETUP_MODEL}-${SETUP_FLEET_NUMBER}"
+elif [[ -n "$SETUP_FLEET_NUMBER" ]]; then
+    HELLO_FLEET_ID="stretch-se4-${SETUP_FLEET_NUMBER}"
     echo "Using HELLO_FLEET_ID constructed from environment variables: $HELLO_FLEET_ID"
 else
     # Original interactive prompt if no automation variables provided
@@ -23,36 +23,7 @@ else
         exit 1
     fi
 
-    PS3="Select model type: "
-
-
-    select model in stretch-re1 stretch-re2 stretch-se3 stretch-se4
-    do
-        echo "Selected model: $model"
-
-      if [[ "$model" == "stretch-re1" ]]
-      then
-        break
-      fi
-
-     if [[ "$model" == "stretch-re2" ]]
-      then
-        break
-      fi
-
-     if [[ "$model" == "stretch-se3" ]]
-      then
-        break
-      fi
-
-     if [[ "$model" == "stretch-se4" ]]
-      then
-        break
-      fi
-
-    done
-
-    pre=$model"-"
+    pre="stretch-se4-"
 
     echo -n "Enter fleet id xxxx for $pre""xxxx> "
     read id
