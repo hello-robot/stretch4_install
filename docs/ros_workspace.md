@@ -4,21 +4,25 @@
 
 ROS1 and ROS2 organize software by "workspaces", where ROS packages are developed, compiled, and made available to run from the command line. By default, a ROS1 workspace called `catkin_ws` is available in the home directory. Similarly, a ROS2 workspace called `ament_ws` is available in the home directory. The operating system installed (and therefore version of ROS installed) on your robot dictates whether you'll have a `catkin_ws` or `ament_ws` folder.
 
-This guide will show you how to replace existing or create new ROS1/2 workspaces for developing ROS software.
+This guide shows you how to create the ROS 2 workspace, or update an existing one, with `stretch_update_ros_workspace` from the [`hello-robot-stretch4-install`](./updating.md) package.
 
 ## How
 
-Open a terminal and execute the following.
+Open a terminal and check what would change:
 
 ```bash
-cd ~
-git clone https://github.com/hello-robot/stretch4_install
-cd stretch4_install
-git pull
-git checkout main
-git pull
-./stretch_update_ros_workspace.sh
+stretch_update_ros_workspace --check
 ```
+
+If `~/ament_ws` doesn't exist, it is created and built. Otherwise, repos that are behind their remote are pulled, repos listed in the workspace's `.repos` file but missing are cloned, and the workspace's dependencies are installed with rosdep before it is rebuilt with colcon. To do that, run:
+
+```bash
+stretch_update_ros_workspace
+```
+
+It lists what it will do and asks you to confirm. Add `--yes` to skip the prompt.
+
+To replace an existing workspace from scratch instead, delete or rename `~/ament_ws` first, then run `stretch_update_ros_workspace`.
 
 ## Wrap up
 

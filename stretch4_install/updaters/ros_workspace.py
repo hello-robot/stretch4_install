@@ -1,0 +1,244 @@
+"""stretch_update_ros_workspace: the ROS 2 workspace (~/ament_ws) and its repos."""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+
+from stretch4_install.paths import factory_os_dir
+from stretch4_install.updaters import gitutil
+from stretch4_install.updaters.base import (
+    STATUS_INFO,
+    STATUS_MISSING,
+    STATUS_OK,
+    STATUS_UPDATE,
+    CheckResult,
+    Log,
+    UpdateItem,
+    Updater,
+    run_command,
+)
+
+ROS_DISTRO = 'jazzy'
+REPOS_FILE = f'stretch_ros2_{ROS_DISTRO}.repos'
+GROUP_WORKSPACE = 'Workspace'
+GROUP_REPOS = 'Repos in the workspace'
+WORKSPACE_KEY = 'workspace'
+
+
+def workspace_dir() -> str:
+    """
+    Path of the ROS 2 workspace.
+
+    Honors STRETCH_AMENT_WS, then the sourced workspace (COLCON_PREFIX_PATH), and
+    falls back to ~/ament_ws.
+
+    Returns:
+        The workspace path.
+    """
+    ws = os.environ.get('STRETCH_AMENT_WS', '')
+    if not ws:
+        prefix = os.environ.get('COLCON_PREFIX_PATH', '').split(':')[0]
+        ws = os.path.dirname(prefix) if prefix else ''
+    return os.path.expanduser(ws or '~/ament_ws')
+
+
+def read_repos_file(path: str) -> dict[str, dict[str, str]]:
+    """
+    Read a vcstool .repos file.
+
+    Only the flat layout used by Hello Robot's .repos files is supported, which avoids
+    a YAML dependency.
+
+    Args:
+        path: Path of the .repos file.
+
+    Returns:
+        A mapping from repo folder name to its 'type', 'url' and 'version'.
+    """
+    repos: dict[str, dict[str, str]] = {}
+    current = None
+    with open(path) as f:
+        for line in f:
+            if not line.strip() or line.lstrip().startswith('#') or line.startswith('repositories:'):
+                continue
+            m = re.match(r'^  (\S[^:]*):\s*$', line)
+            if m:
+                current = repos.setdefault(m.group(1), {})
+                continue
+            m = re.match(r'^    (\w+):\s*(.+?)\s*$', line)
+            if m and current is not None:
+                current[m.group(1)] = m.group(2)
+    return repos
+
+
+class RosWorkspaceUpdater(Updater):
+    """Creates the ROS 2 workspace, or pulls its repos and rebuilds it."""
+
+    name = 'ros_workspace'
+    command = 'stretch_update_ros_workspace'
+    title = 'ROS 2 Workspace'
+    description = ('Create the Stretch ROS 2 workspace (~/ament_ws), or pull its repos, '
+                   'install their dependencies and rebuild it.')
+
+    def __init__(self, ws: str | None = None) -> None:
+        """
+        Initialize the updater.
+
+        Args:
+            ws: Workspace path, or None to find it with workspace_dir().
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        self.ws = ws or workspace_dir()
+        self.repos_file = str(factory_os_dir() / REPOS_FILE)
+
+    @property
+    def src(self) -> str:
+        """
+        The workspace's src directory.
+
+        Returns:
+            The path of <workspace>/src.
+        """
+        return os.path.join(self.ws, 'src')
+
+    def check(self) -> CheckResult:
+        """
+        Check that the workspace exists, that it has every repo in the .repos file, and
+        whether its repos are behind their remotes.
+
+        Returns:
+            The check result.
+        """
+        result = CheckResult()
+        if not os.path.isdir(self.src):
+            result.items.append(UpdateItem(
+                key=WORKSPACE_KEY, name=self.ws, status=STATUS_MISSING, group=GROUP_WORKSPACE, action='Create',
+                detail='workspace not found: it will be created and built', needs_terminal=True))
+            return result
+
+        built = os.path.isfile(os.path.join(self.ws, 'install', 'setup.bash'))
+        result.items.append(UpdateItem(
+            key=WORKSPACE_KEY, name=self.ws, status=STATUS_OK if built else STATUS_INFO, group=GROUP_WORKSPACE,
+            installed='built' if built else 'not built',
+            detail='' if built else 'it is rebuilt when a repo is updated'))
+
+        try:
+            expected = read_repos_file(self.repos_file)
+        except OSError as e:
+            expected = {}
+            result.warnings.append(f'Could not read {self.repos_file}: {e}')
+
+        statuses = gitutil.statuses(gitutil.repos_in(self.src))
+        present = {s['name'] for s in statuses}
+        for s in statuses:
+            item = UpdateItem(key=s['name'], name=s['name'], status=STATUS_INFO, group=GROUP_REPOS,
+                              installed=f'{s["branch"] or "@"} {s["sha"]}'.strip(),
+                              detail=s['detail'] or s['status'], needs_terminal=True)
+            if s['status'] in gitutil.GIT_NEEDS_PULL:
+                item.status = STATUS_UPDATE
+                item.action = 'Git Pull'
+            elif s['status'] == gitutil.GIT_OK:
+                item.status = STATUS_OK
+                item.detail = ''
+            if s['dirty']:
+                item.detail = (item.detail + '; ' if item.detail else '') + 'uncommitted changes'
+            result.items.append(item)
+
+        for name, spec in expected.items():
+            if name not in present:
+                result.items.append(UpdateItem(
+                    key=name, name=name, status=STATUS_MISSING, group=GROUP_REPOS, available=spec.get('version', ''),
+                    detail=f'in {REPOS_FILE} but not in the workspace', action='Clone', needs_terminal=True))
+
+        unreachable = [s['name'] for s in statuses if s['status'] == gitutil.GIT_UNREACHABLE]
+        if unreachable:
+            result.warnings.append("Couldn't reach the remote of: " + ', '.join(unreachable))
+            result.complete = False
+        return result
+
+    def install_notes(self, items: list[UpdateItem]) -> list[str]:
+        """
+        Warn that the install uses sudo and takes a while.
+
+        Args:
+            items: The items about to be installed.
+
+        Returns:
+            Lines to show before the confirmation prompt.
+        """
+        if any(i.key == WORKSPACE_KEY for i in items):
+            return ['Creating the workspace installs apt packages (sudo) and builds it; this takes a while.']
+        return ['ROS dependencies are installed with rosdep (sudo), then the workspace is rebuilt; '
+                'this takes a while.']
+
+    def apply(self, items: list[UpdateItem], log: Log) -> bool:
+        """
+        Create the workspace, or clone and pull its repos, then install dependencies and rebuild.
+
+        Args:
+            items: Items from the latest check() to install.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every step succeeded.
+        """
+        if any(i.key == WORKSPACE_KEY for i in items):
+            script = factory_os_dir() / 'stretch_create_ament_workspace.sh'
+            cmd = ['bash', str(script), '-w', self.ws]
+            # stretch_install_new_user collects every tool's log in its own log folder
+            if os.environ.get('STRETCH_INSTALL_LOGDIR'):
+                cmd += ['-l', os.environ['STRETCH_INSTALL_LOGDIR']]
+            return run_command(cmd, log, interactive=True)
+
+        ok = True
+        expected = read_repos_file(self.repos_file) if os.path.isfile(self.repos_file) else {}
+        for item in items:
+            path = os.path.join(self.src, item.name)
+            if item.action == 'Clone':
+                spec = expected[item.name]
+                cmd = ['git', 'clone', '--recurse-submodules', spec['url'], path]
+                if spec.get('version'):
+                    cmd[2:2] = ['--branch', spec['version']]
+                ok &= run_command(cmd, log, env=gitutil.GIT_ENV)
+            else:
+                ok &= run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                ok &= run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+        if not ok:
+            log('Not rebuilding: a repo failed to update.')
+            return False
+        return self.rebuild(log)
+
+    def rebuild(self, log: Log) -> bool:
+        """
+        Install the workspace's ROS dependencies and rebuild it.
+
+        Args:
+            log: Called with each line of progress output.
+
+        Returns:
+            True if rosdep and colcon both succeeded.
+        """
+        ws = shlex.quote(self.ws)
+        # The rosdep flags match stretch_create_ament_workspace.sh
+        script = (f'source /opt/ros/{ROS_DISTRO}/setup.bash && cd {ws} && '
+                  f'rosdep install --rosdistro={ROS_DISTRO} -iy --from-paths src && '
+                  'colcon build --symlink-install')
+        env = dict(os.environ, COLCON_EXTENSION_BLOCKLIST='colcon_core.event_handler.desktop_notification')
+        return run_command(['bash', '-c', script], log, env=env, interactive=True)
+
+
+def main() -> int:
+    """
+    Entry point of stretch_update_ros_workspace.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.base import run_cli
+    return run_cli(RosWorkspaceUpdater())

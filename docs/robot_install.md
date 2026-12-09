@@ -91,7 +91,7 @@ Next, use git to pull down the [Stretch4 Install](https://github.com/hello-robot
 git clone https://github.com/hello-robot/stretch4_install ~/stretch4_install
 cd ~/stretch4_install
 git pull
-./stretch_new_robot_install.sh
+./stretch_install_new_robot.sh
 ```
 
 Once the script has started, it will ask you for your robot's serial number, Y/N confirmation, and the password. Then, the script will typically take 20-30 minutes to complete on a wired connection. Once it finishes, it should print out something similar to:

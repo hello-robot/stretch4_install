@@ -73,12 +73,7 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 1
 fi
 
-DIR=`pwd`
-echo "Checking Stretch Install cloned to right place..."
-if [[ ! -d "$HOME/stretch4_install" ]]; then
-    echo "Expecting Stretch4 Install to be in home folder. Exiting."
-    exit 1
-fi
+DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if [ $do_factory_install = 'false' ]; then
     echo "Checking robot calibration data in home folder..."
@@ -97,12 +92,15 @@ do
 done
 
 echo "Checking install repo is up-to-date..."
-git remote update &> /dev/null
-LOCAL=$(git rev-parse @)
-REMOTE=$(git rev-parse @{u})
-if [ ! $LOCAL = $REMOTE ]; then
-    echo "Repo not up-to-date. Please perform a 'git pull'. Exiting."
-    exit 1
+# Only when running from a git clone; a pip-installed package has no repo to check
+if git -C "$DIR" rev-parse --git-dir &> /dev/null; then
+    git -C "$DIR" remote update &> /dev/null
+    LOCAL=$(git -C "$DIR" rev-parse @)
+    REMOTE=$(git -C "$DIR" rev-parse @{u})
+    if [ ! $LOCAL = $REMOTE ]; then
+        echo "Repo not up-to-date. Please perform a 'git pull'. Exiting."
+        exit 1
+    fi
 fi
 
 echo "Waiting for apt lock..."

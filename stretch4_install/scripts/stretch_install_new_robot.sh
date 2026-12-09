@@ -1,6 +1,11 @@
 #!/bin/bash
 set -o pipefail
 
+# Paths are relative to this script, so it runs the same from a git clone of
+# stretch4_install and from the installed hello-robot-stretch4-install package
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+FACTORY_DIR="$(cd "$SCRIPT_DIR/../factory" && pwd)"
+
 do_factory_install='false'
 do_update='false'
 do_golden_image_setup='false'
@@ -98,7 +103,7 @@ fi
 if [[ -n "$SETUP_FLEET_ID" ]]; then
     if [[ ! $SETUP_FLEET_ID =~ ^stretch-(re1|re2|se3|se4)-[0-9]{4}$ ]]; then
         echo "Error: Fleet ID '$SETUP_FLEET_ID' does not match required format stretch-(re1|re2|se3|se4)-XXXX."
-        echo "Run 'stretch_new_robot_install.sh -h' for help."
+        echo "Run 'stretch_install_new_robot -h' for help."
         exit 1
     fi
 fi
@@ -142,58 +147,56 @@ function echo_failure_help {
 if $do_update; then
     # -u: Only run system update (lightweight repo pull)
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_system_update.sh -l $logdir |& tee $logfile_update
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_system_update.sh -l $logdir |& tee $logfile_update
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 elif $do_golden_image_setup; then
     # -g: Run system update + system install + user install + golden image setup
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_system_update.sh -l $logdir |& tee $logfile_update
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_system_update.sh -l $logdir |& tee $logfile_update
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_install_system.sh -l $logdir |& tee $logfile_system
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_install_system.sh -l $logdir |& tee $logfile_system
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install
-    ./stretch_new_user_install.sh -l $logdir |& tee $logfile_user
+    bash "$SCRIPT_DIR/stretch_install_new_user.sh" -l $logdir |& tee $logfile_user
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_fleet_configure.sh -l $logdir |& tee $logfile_golden_image
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_fleet_configure.sh -l $logdir |& tee $logfile_golden_image
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 else
     # Default: Run initial setup + system install + user install
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_initial_setup.sh $do_factory_install |& tee $logfile_initial
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_initial_setup.sh $do_factory_install |& tee $logfile_initial
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_install_system.sh -l $logdir |& tee $logfile_system
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_install_system.sh -l $logdir |& tee $logfile_system
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install
-    ./stretch_new_user_install.sh -l $logdir |& tee $logfile_user
+    bash "$SCRIPT_DIR/stretch_install_new_user.sh" -l $logdir |& tee $logfile_user
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
@@ -201,15 +204,15 @@ fi
 
 if $do_factory_install; then
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_install_dev_tools.sh -l $logdir |& tee $logfile_dev_tools
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_install_dev_tools.sh -l $logdir |& tee $logfile_dev_tools
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi
 
     echo ""
-    cd $HOME/stretch4_install/factory/$factory_osdir
-    ./stretch_system_update.sh -l $logdir |& tee $logfile_update
+    cd "$FACTORY_DIR/$factory_osdir"
+    bash ./stretch_system_update.sh -l $logdir |& tee $logfile_update
     if [ $? -ne 0 ]; then
         echo_failure_help
     fi

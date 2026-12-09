@@ -1,5 +1,17 @@
 #!/bin/bash
-set -e 
+set -e
+
+# Paths are relative to this script, so it runs the same from a git clone of
+# stretch4_install and from the installed hello-robot-stretch4-install package
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+PKG_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+FACTORY_DIR="$PKG_DIR/factory"
+REPO_ROOT="$(cd "$PKG_DIR/.." && pwd)"
+if [ -f "$REPO_ROOT/pyproject.toml" ] && grep -q 'hello-robot-stretch4-install' "$REPO_ROOT/pyproject.toml"; then
+    FROM_CLONE=true
+else
+    FROM_CLONE=false
+fi
 
 REDIRECT_LOGDIR="$HOME/stretch_user/log"
 CREATE_USER=""
@@ -45,16 +57,22 @@ if [ -n "$CREATE_USER" ]; then
         fi
     fi
     
-    echo "Copying stretch4_install to the new user's home directory..."
-    SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
-    sudo mkdir -p "/home/$CREATE_USER/stretch4_install"
-    sudo cp -r "$SCRIPT_DIR/." "/home/$CREATE_USER/stretch4_install/"
-    sudo chown -R "$CREATE_USER:$CREATE_USER" "/home/$CREATE_USER/stretch4_install"
-    
+    # Give the new user their own copy to install from: the whole clone, or the
+    # installed package laid out the same way (stretch4_install/stretch4_install/...)
+    DEST="/home/$CREATE_USER/stretch4_install"
+    echo "Copying stretch4_install to $DEST..."
+    sudo mkdir -p "$DEST"
+    if $FROM_CLONE; then
+        sudo cp -r "$REPO_ROOT/." "$DEST/"
+    else
+        sudo cp -r "$PKG_DIR" "$DEST/"
+    fi
+    sudo chown -R "$CREATE_USER:$CREATE_USER" "$DEST"
+
     echo "Switching execution to $CREATE_USER..."
-    exec sudo -i -u "$CREATE_USER" bash -c "cd \"/home/$CREATE_USER/stretch4_install\" && IS_SECONDARY_USER_INSTALL=1 \"/home/$CREATE_USER/stretch4_install/stretch_new_user_install.sh\" ${FORWARD_ARGS[*]}"
+    exec sudo -i -u "$CREATE_USER" bash -c "cd \"$DEST\" && IS_SECONDARY_USER_INSTALL=1 bash \"$DEST/stretch4_install/scripts/stretch_install_new_user.sh\" ${FORWARD_ARGS[*]}"
 fi
-REDIRECT_LOGFILE="$REDIRECT_LOGDIR/stretch_new_user_install.`date '+%Y%m%d%H%M'`_redirected.txt"
+REDIRECT_LOGFILE="$REDIRECT_LOGDIR/stretch_install_new_user.`date '+%Y%m%d%H%M'`_redirected.txt"
 
 
 function on_failure {
@@ -74,8 +92,7 @@ function on_failure {
 trap 'on_failure $LINENO "$BASH_COMMAND"' ERR
 
 # TODO: no prompting in scripts included inside new_robot_install
-# SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
-# "$SCRIPT_DIR/factory/setup_git.sh"
+# "$FACTORY_DIR/setup_git.sh"
 
 source /etc/os-release
 factory_osdir="$VERSION_ID"
@@ -135,8 +152,7 @@ if [ "$UPDATING" = true ]; then
 else
     if [ "$USER" != "hello-robot" ]; then
         echo "Non-hello-robot user detected. Attempting to copy calibration data from hello-robot account..."
-        SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
-        if [ -f "$SCRIPT_DIR/stretch_copy_calibration.sh" ] && sudo "$SCRIPT_DIR/stretch_copy_calibration.sh" --force -u "$USER"; then
+        if [ -f "$FACTORY_DIR/stretch_copy_calibration.sh" ] && sudo bash "$FACTORY_DIR/stretch_copy_calibration.sh" --force -u "$USER"; then
             echo "Successfully copied calibration data from hello-robot."
         else
             echo "Failed to copy hello-robot calibration data or copy utility not found. Falling back to factory defaults..."
@@ -155,7 +171,7 @@ chmod -R a-x,o-w,+X ~/stretch_user
 # TODO: Figure out which of these are needed in Stretch 4
 # echo "Setting up this user to start the robot's code automatically on boot..."
 # mkdir -p ~/.config/autostart
-# cp ~/stretch4_install/factory/$factory_osdir/hello_robot_audio.desktop ~/.config/autostart/
+# cp "$FACTORY_DIR/$factory_osdir/hello_robot_audio.desktop" ~/.config/autostart/
 
 echo "Setting up stretch_gamepad_teleop to run on startup..."
 mkdir -p ~/.config/autostart
@@ -173,7 +189,7 @@ EOF
 chmod +x ~/.config/autostart/stretch_gamepad_teleop.desktop
 
 echo "Updating media assets..."
-sudo cp $HOME/stretch4_install/factory/$factory_osdir/stretch_about.png /etc/hello-robot
+sudo cp "$FACTORY_DIR/$factory_osdir/stretch_about.png" /etc/hello-robot
 
 echo "Install uv"
 curl -LsSf https://astral.sh/uv/install.sh | sh &>> $REDIRECT_LOGFILE
@@ -196,87 +212,52 @@ echo ""
 
 if [[ $factory_osdir = "24.04" ]]; then
     echo "Disabling audio suppression"
-    python3 $HOME/stretch4_install/factory/$factory_osdir/hello_robot_audio_disable_suspension.py &>> $REDIRECT_LOGFILE
-
-    echo "Routing OS power commands through the robot's power board..."
-    sudo $HOME/stretch4_install/factory/$factory_osdir/stretch_power_config.sh --apply &>> $REDIRECT_LOGFILE
-
-    export PIP_BREAK_SYSTEM_PACKAGES=1
-    echo "###########################################"
-    echo "INSTALLATION OF USER LEVEL PIP3 PACKAGES"
-    echo "###########################################"
-    echo "Upgrade pip3"
-    python3 -m pip -q install --no-warn-script-location --user --upgrade pip &>> $REDIRECT_LOGFILE
-    echo "Clear pip cache"
-    python3 -m pip cache purge &>> $REDIRECT_LOGFILE
-    
-    echo "Install Stretch 4 URDF"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-urdf &>> $REDIRECT_LOGFILE
-
-    echo "Install Stretch 4 Flying Gripper"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-flying-gripper &>> $REDIRECT_LOGFILE
-
-    echo "Install Stretch 4 Body"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-body &>> $REDIRECT_LOGFILE
-
-    echo "Install Stretch 4 Tray"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-tray &>> $REDIRECT_LOGFILE
-
-    echo "Install Stretch 4 PyHesai Wrapper"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-pyhesai-wrapper &>> $REDIRECT_LOGFILE
-
-    echo "Install Stretch 4 Kinematics"
-    python3 -m pip -q install --upgrade hello-robot-stretch4-kinematics &>> $REDIRECT_LOGFILE
-
-
-    echo ""
-    echo "###########################################"
-    echo "CHECKING LIDAR PTP GRANDMASTER and LIDAR CONFIGURATION"
-    echo "###########################################"
-    echo ""
-    # Invoked via python3 -m since ~/.local/bin may not be on PATH yet
-    PTP_MANAGER="python3 -m stretch4_pyhesai_wrapper.tools.REx_ptp_manager"
-    if ! python3 -c "import stretch4_pyhesai_wrapper.tools.REx_ptp_manager" &>> $REDIRECT_LOGFILE; then
-        echo "REx_ptp_manager not available in the installed stretch4_pyhesai_wrapper, skipping PTP setup."
-    elif $PTP_MANAGER --status &>> $REDIRECT_LOGFILE; then
-        echo "Lidar PTP grandmaster and lidar configuration already set up."
-    elif [ -t 0 ]; then
-        $PTP_MANAGER --status || true
-        read -p "Lidar PTP grandmaster or lidar configuration is not set up. Run REx_ptp_manager --install now? [Y/n] " response
-        if [[ ! "$response" =~ ^[Nn]$ ]]; then
-            if $PTP_MANAGER --install 2>&1 | tee -a $REDIRECT_LOGFILE; [ ${PIPESTATUS[0]} -ne 0 ]; then
-                echo "WARNING: REx_ptp_manager --install failed. Run 'REx_ptp_manager --install' later to synchronize the lidars."
-            fi
-        else
-            echo "Skipping. Run 'REx_ptp_manager --install' later to synchronize the lidars."
-        fi
-    else
-        echo "Non-interactive environment detected, skipping PTP setup. Run 'REx_ptp_manager --install' later to synchronize the lidars."
-    fi
-
-    echo "###########################################"
-    echo "INSTALLING SERVICES"
-    echo "###########################################"
-    if [ -z "$IS_SECONDARY_USER_INSTALL" ]; then
-        echo "Install the services"
-        "$HOME/stretch4_install/factory/$factory_osdir/background_services_installer.sh" &>> $REDIRECT_LOGFILE
-    else
-        echo "========================================================================"
-        echo "This installation was run automatically to run on a different user account."
-        echo "Configuring automatic service startup on first login."
-        echo -e "\n# Run service install once on first login\nbash ~/stretch4_install/factory/24.04/background_services_installer.sh --auto-startup &" >> "$HOME/.bashrc"
-        echo "========================================================================"
-        echo ""
-    fi
+    python3 "$FACTORY_DIR/$factory_osdir/hello_robot_audio_disable_suspension.py" &>> $REDIRECT_LOGFILE
 fi
 
+export PIP_BREAK_SYSTEM_PACKAGES=1
+export PATH="$HOME/.local/bin:$PATH"
+# Tools that write their own logs put them next to this install's
+export STRETCH_INSTALL_LOGDIR="$REDIRECT_LOGDIR"
 
+echo "###########################################"
+echo "INSTALLATION OF USER LEVEL PIP3 PACKAGES"
+echo "###########################################"
+echo "Upgrade pip3"
+python3 -m pip -q install --no-warn-script-location --user --upgrade pip &>> $REDIRECT_LOGFILE
 
+if $FROM_CLONE; then
+    echo "Install Stretch 4 Install (stretch_update_* tools) from $REPO_ROOT"
+    python3 -m pip -q install --no-warn-script-location --upgrade "$REPO_ROOT" &>> $REDIRECT_LOGFILE
+fi
+
+echo "Install Stretch 4 Python packages"
+stretch_update_python_packages --auto_install --yes &>> $REDIRECT_LOGFILE
 
 echo ""
 echo "###########################################"
 echo "CREATING ROS WORKSPACE"
 echo "###########################################"
-if [[ $factory_osdir = "24.04" ]]; then
-    ~/stretch4_install/factory/$factory_osdir/stretch_create_ament_workspace.sh -w "$HOME/ament_ws" -l $REDIRECT_LOGDIR
+stretch_update_ros_workspace --auto_install --yes
+
+echo ""
+echo "###########################################"
+echo "INSTALLING SERVICES"
+echo "###########################################"
+# The services that run as this user need this user's systemd session, which doesn't
+# exist when installing for another account (-u). Install what can be installed now,
+# and anything left over on this user's first login.
+if ! stretch_update_services --auto_install --yes &>> $REDIRECT_LOGFILE; then
+    echo "Not every service installed now; see $REDIRECT_LOGFILE"
+fi
+if ! stretch_update_services --check &>> $REDIRECT_LOGFILE; then
+    bash "$FACTORY_DIR/$factory_osdir/background_services_installer.sh" --register
+fi
+
+echo ""
+echo "###########################################"
+echo "CHECKING FIRMWARE"
+echo "###########################################"
+if ! stretch_update_firmware --check; then
+    echo "Firmware is not up to date, or could not be checked (see above). Update it with: stretch_update_firmware"
 fi

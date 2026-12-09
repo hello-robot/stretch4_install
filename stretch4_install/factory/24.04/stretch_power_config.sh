@@ -27,6 +27,7 @@
 # Usage:
 #   sudo ./stretch_power_config.sh --apply   (or --disable)
 #   sudo ./stretch_power_config.sh --revert  (or --enable)
+#   ./stretch_power_config.sh --status       (exit 0 applied, 3 not applied, 4 outdated)
 # ==============================================================================
 
 set -euo pipefail
@@ -54,6 +55,30 @@ GUARDED_CMDS=(shutdown poweroff halt reboot gnome-session-quit)
 LEGACY_EXT_DIR="/usr/share/gnome-shell/extensions/hide-poweroff@robot.local"
 LEGACY_WRAPPERS=(/usr/local/sbin/poweroff /usr/local/sbin/shutdown /usr/local/sbin/halt)
 
+# Bump when apply_config changes what it installs, so stretch_update_services re-applies it
+CONFIG_VERSION=5
+VERSION_FILE="${LIB_DIR}/VERSION"
+
+# --status: report whether the current configuration is applied. Needs no root.
+#   exit 0: applied and current   exit 3: not applied   exit 4: an older version is applied
+if [[ "${1:-}" == "--status" ]]; then
+  if [[ -d "$LEGACY_EXT_DIR" ]]; then
+    echo "outdated (v4 applied, current: v${CONFIG_VERSION})"
+    exit 4
+  fi
+  if [[ ! -f "$LOGIND_CONF" || ! -x "$GUARD" ]]; then
+    echo "not applied"
+    exit 3
+  fi
+  installed=$(cat "$VERSION_FILE" 2>/dev/null || true)
+  if [[ "$installed" != "$CONFIG_VERSION" ]]; then
+    echo "outdated (v${installed:-unknown} applied, current: v${CONFIG_VERSION})"
+    exit 4
+  fi
+  echo "applied (v${CONFIG_VERSION})"
+  exit 0
+fi
+
 if [[ "$EUID" -ne 0 ]]; then
   echo "[ERROR] Please run this script as root (sudo)." >&2
   exit 1
@@ -63,6 +88,7 @@ usage() {
   echo "Usage: sudo $0 [--apply | --revert]"
   echo "  --apply   (or --disable) Route desktop and CLI power commands through the robot"
   echo "  --revert  (or --enable)  Restore default Ubuntu desktop & CLI behavior"
+  echo "  --status                 Report whether the current configuration is applied (no sudo needed)"
   exit 1
 }
 
@@ -565,6 +591,7 @@ EOF
   echo "==> [8/8] Reloading system services..."
   systemctl daemon-reload
   systemctl restart polkit 2>/dev/null || true
+  echo "$CONFIG_VERSION" > "$VERSION_FILE"
   echo "[SUCCESS] Robot power configuration APPLIED!"
   echo "          Log out and back in (or restart GNOME Shell) to see the Robot Power Off menu."
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 export COLCON_EXTENSION_BLOCKLIST=colcon_core.event_handler.desktop_notification
-SCRIPT_DIR=$(cd $(dirname "$0") && pwd)
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 
 
 REDIRECT_LOGDIR="$HOME/stretch_user/log"
@@ -88,7 +88,7 @@ mkdir -p $AMENT_WSDIR/src
 
 echo "Cloning the workspace's packages..."
 cd $AMENT_WSDIR/src
-vcs import --input ~/stretch4_install/factory/24.04/stretch_ros2_jazzy.repos &>> $REDIRECT_LOGFILE
+vcs import --input "$SCRIPT_DIR/stretch_ros2_jazzy.repos" &>> $REDIRECT_LOGFILE
 
 echo "Cloning HesaiLidar_ROS_2.0 submodules..."
 cd $AMENT_WSDIR/src/HesaiLidar_ROS_2.0
@@ -131,11 +131,4 @@ echo "source $AMENT_WSDIR/install/setup.bash" >> ~/.bashrc
 echo "source /usr/share/colcon_cd/function/colcon_cd.sh" >> ~/.bashrc
 
 
-echo "Installing Zenoh router system service..."
-sudo cp "$SCRIPT_DIR/stretch-ros2-zenoh-router.service" /etc/systemd/system/
-sudo sed -i "s|__USER__|$USER|g" /etc/systemd/system/stretch-ros2-zenoh-router.service
-sudo sed -i "s|__USER_HOME__|$HOME|g" /etc/systemd/system/stretch-ros2-zenoh-router.service
-
-sudo systemctl daemon-reload
-sudo systemctl enable stretch-ros2-zenoh-router.service
-sudo systemctl restart stretch-ros2-zenoh-router.service
+"$SCRIPT_DIR/stretch_install_zenoh_router.sh"

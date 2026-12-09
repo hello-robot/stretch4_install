@@ -1,6 +1,6 @@
 # Docker-Based Stretch Installation Testing
 
-This directory contains utility scripts and configurations for building and testing the Stretch Robot Installation script (`stretch_new_robot_install.sh`) in an isolated Docker container. 
+This directory contains utility scripts and configurations for building and testing the Stretch Robot Installation script (`stretch_install_new_robot.sh`) in an isolated Docker container. 
 
 A GitHub Actions workflow is also configured to run these tests automatically on push or pull requests to the `main` branch.
 
