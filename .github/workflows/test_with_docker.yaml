@@ -1,4 +1,4 @@
-name: Run stretch_new_robot_install.sh in a Docker container
+name: Run stretch_install_new_robot.sh in a Docker container
 
 on:
   push:

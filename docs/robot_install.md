@@ -44,12 +44,12 @@ It is a good idea to backup all valuable data beforehand. If your new robot inst
 In particular, your new robot install will require the old install's robot calibration data. The steps to copy this material from an existing install is:
 
 1. Boot into the robot's original Ubuntu partition and plug in a USB key.
-2. The robot calibration data lives inside of a directory called `stretch-<yyy>-<xxxx>`, where `<yyy>` is your robot model number ("re1" for a Stretch RE1, "re2" for a Stretch 2, "se3" for a Stretch 3, or "se4" for a Stretch 4), and `<xxxx>` is your robot's serial number. There's a few versions of this directory and you will need to decide which version to backup. Each Ubuntu user has a version of this directory located at `/home/$USER/stretch_user/stretch-<yyy>-<xxxx>`. These user versions are updated when the user runs a URDF calibration, swaps out an end effector, updates Stretch parameters, and more. There's also a system version located at `/etc/hello-robot/stretch-<yyy>-<xxxx>`, which is likely the oldest version since it was created at Hello Robot HQ. If you're not sure which version to backup, use the version at `/etc/hello-robot/stretch-<yyy>-<xxxx>` for the next step.
-3. Copy the `stretch-<yyy>-<xxxx>` directory to a USB key.
-   * For example, if you're copying the system version, you can run a command similar to `cp -r /etc/hello-robot/stretch-<yyy>-<xxxx> /media/$USER/<USBKEY>` from the command line, where `<USBKEY>` and `<xxxx>` is replaced with the mounted USB key's name and the robot's serial number, respectively.
+2. The robot calibration data lives inside of a directory called `stretch-se4-<xxxx>`, where `<xxxx>` is your robot's serial number. There's a few versions of this directory and you will need to decide which version to backup. Each Ubuntu user has a version of this directory located at `/home/$USER/stretch_user/stretch-se4-<xxxx>`. These user versions are updated when the user runs a URDF calibration, swaps out an end effector, updates Stretch parameters, and more. There's also a system version located at `/etc/hello-robot/stretch-se4-<xxxx>`, which is likely the oldest version since it was created at Hello Robot HQ. If you're not sure which version to backup, use the version at `/etc/hello-robot/stretch-se4-<xxxx>` for the next step.
+3. Copy the `stretch-se4-<xxxx>` directory to a USB key.
+   * For example, if you're copying the system version, you can run a command similar to `cp -r /etc/hello-robot/stretch-se4-<xxxx> /media/$USER/<USBKEY>` from the command line, where `<USBKEY>` and `<xxxx>` is replaced with the mounted USB key's name and the robot's serial number, respectively.
    * Or, you can open the file explorer to copy the directory.
 
-If your previous partition is corrupted or inaccessible, contact Hello Robot support and they will be able to supply an older version of the `stretch-<yyy>-<xxxx>` directory.
+If your previous partition is corrupted or inaccessible, contact Hello Robot support and they will be able to supply an older version of the `stretch-se4-<xxxx>` directory.
 
 ### Setup the BIOS
 
@@ -81,8 +81,8 @@ The system may not be able to run APT immediately after a reboot as the OS may b
 Next, place the robot's calibration data in the home folder using the following steps:
 
 1. Plug in the USB key that contains the backed up calibration data.
-2. Copy the `stretch-<yyy>-<xxxx>` directory from the USB key into the home folder (i.e. `/home/$USER/`).
-   * For example, you can run a command similar to `cp -r /media/$USER/<USBKEY>/stretch-<yyy>-<xxxx> /home/$USER/` from the command line, where `<USBKEY>` and `<xxxx>` are replaced with your USB key's name and your robot's serial number, respectively.
+2. Copy the `stretch-se4-<xxxx>` directory from the USB key into the home folder (i.e. `/home/$USER/`).
+   * For example, you can run a command similar to `cp -r /media/$USER/<USBKEY>/stretch-se4-<xxxx> /home/$USER/` from the command line, where `<USBKEY>` and `<xxxx>` are replaced with your USB key's name and your robot's serial number, respectively.
    * Or, you can open the file explorer to copy the directory.
 
 Next, use git to pull down the [Stretch4 Install](https://github.com/hello-robot/stretch4_install) repository and begin the installation process. While Stretch 4 development is happening in private, you'll need the `credential.helper` command below which uses an Hello Robot-private access token to clone our private repos:
@@ -91,7 +91,7 @@ Next, use git to pull down the [Stretch4 Install](https://github.com/hello-robot
 git clone https://github.com/hello-robot/stretch4_install ~/stretch4_install
 cd ~/stretch4_install
 git pull
-./stretch_new_robot_install.sh
+./stretch_install_new_robot.sh
 ```
 
 Once the script has started, it will ask you for your robot's serial number, Y/N confirmation, and the password. Then, the script will typically take 20-30 minutes to complete on a wired connection. Once it finishes, it should print out something similar to:
@@ -133,32 +133,32 @@ You are performing a new robot install on a robot that has already gone through 
 ######################
 # STRETCH BASHRC SETUP
 ######################
-export HELLO_FLEET_PATH=/home/ubuntu/stretch_user
-export HELLO_FLEET_ID=stretch-re1-1000
+export HELLO_FLEET_PATH=/home/hello-robot/stretch_user
+export HELLO_FLEET_ID=stretch-se4-1000
 export PATH=${PATH}:~/.local/bin
 export LRS_LOG_LEVEL=None #Debug
-source /opt/ros/noetic/setup.bash
-source /home/ubuntu/catkin_ws/devel/setup.bash
+source /opt/ros/jazzy/setup.bash
+source /home/hello-robot/ament_ws/install/setup.bash
 [...]
 ```
 
 Delete this section from the `~/.bashrc`. Note that it's common for other programs (e.g. Conda, Ruby) to append to your `~/.bashrc` as well, and deleting those lines accidentally can impede their functionality. Take care to only delete lines related to 'STRETCH BASHRC SETUP' section. Next, open a new terminal. Every new bash shell (i.e. the terminal you open when searching for 'Terminal' in system applications) automatically runs the commands in the `~/.bashrc` dotfile when opened, so the new terminal won't be set up with the lines that were just deleted. Now you can run a new robot install and this error should gone.
 
-### 'Expecting stretch-yyy-xxxx to be present in the home folder' error
+### 'Expecting stretch-se4-xxxx to be present in the home folder' error
 
 If you are seeing the following error:
 
 ```
 [...]
 Checking robot calibration data in home folder...
-Expecting robot calibration stretch-yyy-xxxx to be present in the the home folder. Exiting.
+Expecting robot calibration stretch-se4-xxxx to be present in the the home folder. Exiting.
 
 #############################################
 FAILURE. INSTALLATION DID NOT COMPLETE.
 [...]
 ```
 
-The install scripts exited before performing the robot install because it was unable to find the robot's calibration data folder, 'stretch-yyy-xxxx'. Please ensure you have [backed up your robot's calibration data](robot_install.md#back-up-robot-calibration-data) to a USB key and copied the 'stretch-yyy-xxxx' folder to the home folder of your new partition. See the [Run the robot installation script](robot_install.md#run-the-robot-installation-script) section for more details. Then, run the install scripts again and the error should be gone.
+The install scripts exited before performing the robot install because it was unable to find the robot's calibration data folder, 'stretch-se4-xxxx'. Please ensure you have [backed up your robot's calibration data](robot_install.md#back-up-robot-calibration-data) to a USB key and copied the 'stretch-se4-xxxx' folder to the home folder of your new partition. See the [Run the robot installation script](robot_install.md#run-the-robot-installation-script) section for more details. Then, run the install scripts again and the error should be gone.
 
 ### 'Repo not up-to-date' error
 

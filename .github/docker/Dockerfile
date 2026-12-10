@@ -84,7 +84,7 @@ COPY --chown=hello-robot:hello-robot . /home/hello-robot/stretch4_install
 # This is necessary because:
 # 1. The git remote check won't work in a Docker build context (no .git directory is copied due to .dockerignore)
 # 2. Network connectivity checks (pinging google.com) may fail in some Docker build environments
-RUN cd /home/hello-robot/stretch4_install/factory/24.04 && \
+RUN cd /home/hello-robot/stretch4_install/stretch4_install/factory/24.04 && \
     cp stretch_initial_setup.sh stretch_initial_setup.sh.orig && \
     sed -i '/^echo "Checking install repo is up-to-date..."/,/^fi$/d' stretch_initial_setup.sh && \
     sed -i '/^echo "Waiting to get online..."/,/^done$/c\echo "Skipping network check in Docker environment..."' stretch_initial_setup.sh
@@ -117,7 +117,7 @@ SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 # on SIGPIPE (141) once the script finishes would otherwise fail the step even on a successful install.
 RUN cd /home/hello-robot/stretch4_install && \
     set +e; \
-    yes | ./stretch_new_robot_install.sh -H ${SETUP_FLEET_ID} 2>&1 | tee /home/hello-robot/stretch_user/log/docker_install.log; \
+    yes | ./stretch_install_new_robot.sh -H ${SETUP_FLEET_ID} 2>&1 | tee /home/hello-robot/stretch_user/log/docker_install.log; \
     install_status=${PIPESTATUS[1]}; \
     set -e; \
     if [ "$install_status" -ne 0 ]; then \
@@ -160,7 +160,7 @@ RUN if [ ! -f /etc/hello-robot/hello-robot.conf ]; then \
 
 # Run the secondary user installation test
 RUN cd /home/hello-robot/stretch4_install && \
-    ./stretch_new_user_install.sh -u second_user
+    ./stretch_install_new_user.sh -u second_user
 
 USER root
 

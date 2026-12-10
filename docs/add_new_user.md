@@ -16,17 +16,19 @@ User accounts cannot completely insulate your account from changes in another. F
 
 ## How
 
-From the admin account, open a terminal and pull down the latest Stretch Install repository:
+From the admin account, open a terminal and update the Stretch install tools:
 
 ```{.bash
-cd ~/stretch4_install && git pull
+python3 -m pip install -U hello-robot-stretch4-install
 ```
 
-Run the new user install script and provide the new username using the `-u` flag. This will automatically create the user account (prompting for their new password), provide them admin privileges, set up their home directory, and install the new user environment:
+Run the new user install and provide the new username using the `-u` flag. This will automatically create the user account (prompting for their new password), provide them admin privileges, set up their home directory, and install the new user environment:
 
 ```{.bash
-./stretch_new_user_install.sh -u new_developer_name
+stretch_install_new_user -u new_developer_name
 ```
+
+The new user's Python packages, ROS workspace and services are installed with the `stretch_update_*` tools (see [Updating Stretch's Software](./updating.md)). Services that run as the new user can only be installed from their own login session, so any that can't be installed during setup are installed automatically the first time they log in.
 
 Finally, log out and log back in as the new user account. Reboot the robot and run a system check to confirm everything was set up correctly.
 
@@ -36,7 +38,7 @@ stretch_system_check.py
 
 ### Calibration Data Copy
 
-During the installation process, the setup script automatically runs the `stretch_copy_calibration.sh` utility. This utility copies the calibration and robot configuration files from the main `hello-robot` account (specifically from `/home/hello-robot/stretch_user/$HELLO_FLEET_ID`) to the new user's account. This ensures that the new user has access to all current robot calibrations (e.g. stepper calibrations, camera extrinsics) rather than defaulting to factory configuration.
+During the installation process, the setup script automatically runs the `factory/stretch_copy_calibration.sh` utility. This utility copies the calibration and robot configuration files from the main `hello-robot` account (specifically from `/home/hello-robot/stretch_user/$HELLO_FLEET_ID`) to the new user's account. This ensures that the new user has access to all current robot calibrations (e.g. stepper calibrations, camera extrinsics) rather than defaulting to factory configuration.
 
 The `stretch_copy_calibration.sh` script supports the following command-line flags:
 - `-s, --source USER` : Source user account to copy calibration from (default: `hello-robot`).
@@ -46,7 +48,7 @@ The `stretch_copy_calibration.sh` script supports the following command-line fla
 If you ever need to manually copy or sync the calibration files from the `hello-robot` account to a new user account later, you can run the utility script with `sudo` at any time:
 
 ```{.bash .shell-prompt .copy}
-sudo ~/stretch4_install/stretch_copy_calibration.sh -u new_developer_name
+sudo ~/stretch4_install/stretch4_install/factory/stretch_copy_calibration.sh -u new_developer_name
 ```
 
 Your new user account is now set up successfully!
@@ -78,7 +80,7 @@ cd ~/stretch4_install && git pull
 Run the new user install script to set up the SDK for this new account:
 
 ```{.bash
-./stretch_new_user_install.sh
+./stretch_install_new_user.sh
 ```
 
 Finally, reboot the robot and run a system check in the new user account to confirm everything was set up correctly.

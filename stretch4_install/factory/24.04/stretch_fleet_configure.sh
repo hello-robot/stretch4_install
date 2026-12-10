@@ -1,7 +1,7 @@
 #!/bin/bash
 set -o pipefail
 
-cd $HOME/stretch4_install/factory/24.04
+cd "$(dirname "$(readlink -f "$0")")"
 
 echo "Updating UDEV rules..."
 # the environment variable $SETUP_FLEET_ID might be set by arguments, otherwise fallback to the conf file

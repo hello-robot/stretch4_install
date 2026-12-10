@@ -1,0 +1,176 @@
+"""Console scripts of hello-robot-stretch4-install."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+
+from stretch4_install.paths import SCRIPTS_DIR
+
+
+def _run_script(name: str) -> int:
+    """
+    Run one of the packaged shell scripts with this process's arguments.
+
+    The script is run through bash, since package installs don't always keep the
+    executable bit.
+
+    Args:
+        name: File name of the script in the scripts folder.
+
+    Returns:
+        The script's exit status.
+    """
+    return subprocess.call(['bash', str(SCRIPTS_DIR / name), *sys.argv[1:]])
+
+
+def stretch_install_new_robot() -> int:
+    """
+    Entry point of stretch_install_new_robot: install the full Stretch software stack on a fresh OS.
+
+    Returns:
+        Process exit status.
+    """
+    return _run_script('stretch_install_new_robot.sh')
+
+
+def stretch_install_new_user() -> int:
+    """
+    Entry point of stretch_install_new_user: set up an Ubuntu user for the robot.
+
+    Returns:
+        Process exit status.
+    """
+    return _run_script('stretch_install_new_user.sh')
+
+
+def stretch_update_python_packages() -> int:
+    """
+    Entry point of stretch_update_python_packages.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.python_packages import main
+    return main()
+
+
+def stretch_update_ros_workspace() -> int:
+    """
+    Entry point of stretch_update_ros_workspace.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.ros_workspace import main
+    return main()
+
+
+def stretch_update_firmware() -> int:
+    """
+    Entry point of stretch_update_firmware.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.firmware import main
+    return main()
+
+
+def stretch_update_services() -> int:
+    """
+    Entry point of stretch_update_services.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.services import main
+    return main()
+
+
+def _run_each(commands: list[str], extra: list[str], capture_json: bool = False) -> tuple[int, list[dict]]:
+    """
+    Run each stretch_update_* tool in a separate process, in order.
+
+    Separate processes let each tool run with whatever the previous one installed,
+    e.g. a newer stretch4_body before the firmware check.
+
+    Args:
+        commands: The tools to run.
+        extra: Arguments passed to every tool.
+        capture_json: Collect each tool's JSON output instead of letting it print.
+
+    Returns:
+        A tuple of the worst exit status (1 beats 10 beats 0) and, with capture_json,
+        the decoded JSON of each tool.
+    """
+    worst, results = 0, []
+    for command in commands:
+        exe = shutil.which(command) or command
+        if capture_json:
+            res = subprocess.run([exe, *extra], capture_output=True, text=True)
+            try:
+                results.append(json.loads(res.stdout))
+            except json.JSONDecodeError:
+                results.append({'command': command, 'exit_code': 1, 'items': [], 'complete': False,
+                                'warnings': [(res.stderr or res.stdout).strip()[-500:] or f'{command} failed']})
+            code = res.returncode
+        else:
+            print(f'\n========== {command} {" ".join(extra)} ==========', flush=True)
+            code = subprocess.call([exe, *extra])
+        if code not in (0, 10):
+            worst = 1
+        elif code == 10 and worst == 0:
+            worst = 10
+    return worst, results
+
+
+def stretch_update() -> int:
+    """
+    Entry point of stretch_update: a GUI for every update, or --auto_install / --check
+    to run all the stretch_update_* tools from the terminal.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters import all_updaters
+    commands = [u.command for u in all_updaters()]
+    parser = argparse.ArgumentParser(
+        prog='stretch_update',
+        description='Update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware. '
+                    'Opens a GUI unless --check or --auto_install is given.',
+        epilog='Each part can also be updated on its own with: ' + ', '.join(commands))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--check', action='store_true', help='Run every tool with --check')
+    mode.add_argument('--auto_install', action='store_true',
+                      help='Run every tool with --auto_install: each lists what it will install and asks to confirm')
+    parser.add_argument('-y', '--yes', action='store_true', help='With --auto_install, install without asking')
+    parser.add_argument('--json', action='store_true', help='With --check, print one JSON list of every result')
+    args = parser.parse_args()
+
+    if args.yes and not args.auto_install:
+        parser.error('--yes is only valid with --auto_install')
+    if args.json and not args.check:
+        parser.error('--json is only valid with --check')
+
+    if args.check:
+        if args.json:
+            code, results = _run_each(commands, ['--check', '--json'], capture_json=True)
+            print(json.dumps(results, indent=2))
+            return code
+        code, _ = _run_each(commands, ['--check'])
+        return code
+    if args.auto_install:
+        code, _ = _run_each(commands, ['--auto_install'] + (['--yes'] if args.yes else []))
+        return code
+
+    try:
+        from stretch4_install.gui import main as gui_main
+    except ImportError:
+        print('The stretch_update GUI needs Tk (sudo apt install python3-tk). '
+              'Use stretch_update --check or --auto_install from the terminal instead.')
+        return 1
+    return gui_main()

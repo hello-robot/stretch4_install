@@ -1,0 +1,42 @@
+[project]
+name = "hello-robot-stretch4-install"
+# Versioning follows CalVer (YYYY.MM.DD) for PEP 440 compliance
+version = "2026.12.08"
+description = "Install and update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware."
+readme = "README.md"
+authors = [
+    { name = "Hello Robot Inc.", email = "support@hello-robot.com" },
+]
+license = { file = "LICENSE.md" }
+requires-python = ">=3.10"
+# Standard library only, so it installs on a fresh OS. stretch_update_firmware imports
+# hello-robot-stretch4-body when it runs, and stretch_update needs python3-tk for its GUI.
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+]
+
+[project.urls]
+Homepage = "https://github.com/hello-robot/stretch4_install"
+
+[project.scripts]
+stretch_install_new_robot = "stretch4_install.cli:stretch_install_new_robot"
+stretch_install_new_user = "stretch4_install.cli:stretch_install_new_user"
+stretch_update = "stretch4_install.cli:stretch_update"
+stretch_update_python_packages = "stretch4_install.cli:stretch_update_python_packages"
+stretch_update_ros_workspace = "stretch4_install.cli:stretch_update_ros_workspace"
+stretch_update_firmware = "stretch4_install.cli:stretch_update_firmware"
+stretch_update_services = "stretch4_install.cli:stretch_update_services"
+
+[build-system]
+requires = ["setuptools>=61.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["stretch4_install", "stretch4_install.updaters"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+stretch4_install = ["scripts/*", "factory/*", "factory/*/*", "factory/*/*/*"]

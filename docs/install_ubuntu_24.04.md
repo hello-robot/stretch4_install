@@ -50,9 +50,9 @@ Create a bootable drive with this Ubuntu image. There are many ways to do this, 
     *
 11. Next, select your timezone.
     * ![](../.gitbook/assets/installer_timezone.jpg)
-12. Finally, enter the identifying information as written below, replacing 'stretch-yyy-xxxx' with the appropriate name for the robot. `yyy` is your robot model number ("re1" for a Stretch RE1, "re2" for a Stretch 2, or "se3" for a Stretch 3), and `xxxx` is your robot's serial number. The robot's serial number can be found on a sticker on the left wall of the robot's trunk. Also select the 'Log in automatically' option.
+12. Finally, enter the identifying information as written below, replacing 'xxxx' in 'stretch-se4-xxxx' with your robot's serial number. The robot's serial number can be found on a sticker on the left wall of the robot's trunk. Also select the 'Log in automatically' option.
     * **name:** Hello Robot Inc.
-    * **computer name:** stretch-yyy-xxxx
+    * **computer name:** stretch-se4-xxxx
     * **username:** hello-robot
     * **password:** choose your own
     * ![](../.gitbook/assets/installer_identity.jpg)
