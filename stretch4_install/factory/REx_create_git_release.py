@@ -92,7 +92,7 @@ def require_gh() -> str | None:
     """
     if shutil.which('gh') is None:
         return 'gh is not installed: see https://cli.github.com'
-    ok, _, err = gh('auth', 'status')
+    ok, _, err = gh('auth', 'status', '--active')
     if not ok:
         return f'gh is not logged in: run gh auth login ({err})'
     return None
