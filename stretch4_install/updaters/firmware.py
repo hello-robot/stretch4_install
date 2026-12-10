@@ -1,4 +1,10 @@
-"""stretch_update_firmware: firmware of the robot's boards, flashed with REx_firmware_updater."""
+"""
+stretch_update_firmware: firmware of the robot's boards, flashed with REx_firmware_updater.
+
+With --tag, the firmware is built from that release tag of ~/repos/stretch_firmware_ii
+and flashed by firmware_source.py. stretch_firmware_ii is private, so robots without a
+clone of it ignore the tag and check the latest release binaries instead.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +12,15 @@ import contextlib
 import glob
 import io
 import logging
+import os
+import re
 import shutil
+import sys
+from typing import Any
 
+from stretch4_install.paths import home_path
+from stretch4_install.releases import FIRMWARE_REPO, remote_tag_sha
+from stretch4_install.updaters import gitutil
 from stretch4_install.updaters.base import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -31,6 +44,20 @@ DEVICES = {
     'hello-esp32': ('ESP32', '--esp32'),
     'hello-pixart-j3': ('PixArt J3 (line sensor)', '--pixart'),
 }
+
+# Board -> sketch in stretch_firmware_ii/arduino, as compile_and_upload.py names them
+SKETCHES = {
+    'hello-power-periph': 'hello_pimu2',
+    'hello-motor-lift': 'hello_stepper2',
+    'hello-motor-arm': 'hello_stepper2',
+    'hello-motor-omni-0': 'hello_stepper2',
+    'hello-motor-omni-1': 'hello_stepper2',
+    'hello-motor-omni-2': 'hello_stepper2',
+    'hello-esp32': 'hello_esp',
+    'hello-pixart-j3': 'hello_pixart_j3',
+}
+
+VERSION_RE = re.compile(r'^#define\s+FIRMWARE_VERSION_HR\s+"([^"]+)"', re.M)
 
 BODY_MISSING = ('hello-robot-stretch4-body is not installed, so firmware cannot be checked. '
                 'Install it with stretch_update_python_packages.')
@@ -129,6 +156,34 @@ def robot_hardware_present() -> bool:
     return bool(glob.glob('/dev/hello-*'))
 
 
+def firmware_repo_dir() -> str:
+    """
+    Where a clone of stretch_firmware_ii is looked for.
+
+    Returns:
+        The path of ~/repos/stretch_firmware_ii.
+    """
+    return home_path('repos', FIRMWARE_REPO)
+
+
+def source_firmware_version(repo: str, ref: str, sketch: str) -> str | None:
+    """
+    Read the firmware version a sketch builds at a given commit of stretch_firmware_ii.
+
+    Args:
+        repo: Path of the stretch_firmware_ii clone.
+        ref: A tag, branch or commit in it.
+        sketch: The sketch, e.g. 'hello_pimu2'.
+
+    Returns:
+        The FIRMWARE_VERSION_HR string from the sketch's Common.h (e.g.
+        'hello-pimu2.v0.1.13p13'), or None if it can't be read.
+    """
+    ok, text = gitutil.git(repo, 'show', f'{ref}:arduino/{sketch}/Common.h')
+    m = VERSION_RE.search(text) if ok else None
+    return m.group(1) if m else None
+
+
 class FirmwareUpdater(Updater):
     """Compares the robot's board firmware with the recommended releases and flashes updates."""
 
@@ -139,14 +194,38 @@ class FirmwareUpdater(Updater):
                    'the boards that need it with REx_firmware_updater. Checking does not stop the '
                    'stretch_body_server; flashing does.')
 
+    def __init__(self) -> None:
+        """
+        Initialize the updater.
+
+        Returns:
+            None.
+        """
+        super().__init__()
+        # The stretch_firmware_ii clone the latest check found for self.tag, or None to
+        # flash the release binaries
+        self._repo: str | None = None
+
     def check(self) -> CheckResult:
         """
         Read the installed firmware and the recommended release for every board.
+
+        With a tag and a clone of stretch_firmware_ii in ~/repos, compares each board with
+        the firmware that tag builds instead (see _check_tag()). Without the clone, the
+        tag is ignored, with a warning.
 
         Returns:
             The check result.
         """
         result = CheckResult()
+        self._repo = None
+        if self.tag:
+            repo = firmware_repo_dir()
+            if gitutil.git(repo, 'rev-parse', '--git-dir')[0]:
+                self._repo = repo
+            else:
+                result.warnings.append(f'{FIRMWARE_REPO} is not cloned in ~/repos, so the tag {self.tag} is ignored '
+                                       'for firmware: checking the latest release binaries instead.')
         if not robot_hardware_present():
             result.warnings.append('No robot boards found (/dev/hello-*), so firmware was not checked.')
             result.complete = False
@@ -157,6 +236,8 @@ class FirmwareUpdater(Updater):
             result.warnings.append(err)
             result.complete = False
             return result
+        if self._repo:
+            return self._check_tag(installed, result)
 
         recommended = None
         try:
@@ -210,6 +291,59 @@ class FirmwareUpdater(Updater):
             result.items.append(item)
         return result
 
+    def _check_tag(self, installed: Any, result: CheckResult) -> CheckResult:
+        """
+        Compare each board with the firmware release tag self.tag builds in self._repo.
+
+        The tag's versions are read from the clone when it already has the tag. Otherwise
+        the tag is looked up on the remote (nothing is fetched), and the boards are
+        flashed without knowing the version in advance.
+
+        Args:
+            installed: stretch4_body's FirmwareInstalled table of the boards.
+            result: The result so far, holding any warnings.
+
+        Returns:
+            The check result.
+        """
+        from stretch4_install.updaters.services import parse_firmware_version
+
+        have_tag, _ = gitutil.git(self._repo, 'rev-parse', '--verify', '--quiet', f'refs/tags/{self.tag}^{{commit}}')
+        if not have_tag:
+            _, origin = gitutil.git(self._repo, 'remote', 'get-url', 'origin')
+            reachable, sha = remote_tag_sha(origin or 'origin', self.tag)
+            if not reachable:
+                result.warnings.append(f'Could not reach the remote of ~/repos/{FIRMWARE_REPO} to find {self.tag}.')
+                result.complete = False
+                return result
+            if not sha:
+                result.warnings.append(f'{FIRMWARE_REPO} has no tag {self.tag}.')
+                result.complete = False
+                return result
+
+        for device, (label, _) in DEVICES.items():
+            item = UpdateItem(key=device, name=label, status=STATUS_UPDATE, needs_terminal=True, action='Flash',
+                              available=self.tag)
+            if not installed.is_device_valid(device):
+                item.status, item.action, item.available = STATUS_ERROR, '', ''
+                item.detail = 'not found or not responding'
+                result.items.append(item)
+                continue
+            if installed.is_version_known(device):
+                item.installed = installed.config_info[device]['board_info']['firmware_version']
+            else:
+                item.installed = 'unknown'
+            target = source_firmware_version(self._repo, self.tag, SKETCHES[device]) if have_tag else None
+            if target is None:
+                item.detail = f'built from {FIRMWARE_REPO} {self.tag}; its version is read when flashing'
+            else:
+                item.available = f'{target} ({self.tag})'
+                current = parse_firmware_version(item.installed)
+                if current is not None and current == parse_firmware_version(target):
+                    item.status, item.action = STATUS_OK, ''
+            result.items.append(item)
+        return result
+
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
         Warn that flashing stops the robot server and must not be interrupted.
@@ -220,12 +354,17 @@ class FirmwareUpdater(Updater):
         Returns:
             Lines to show before the confirmation prompt.
         """
-        return ['Flashing stops the stretch_body_server, and starts it again afterwards.',
-                'Keep the robot powered on and do not unplug it until flashing finishes.']
+        notes = ['Flashing stops the stretch_body_server, and starts it again afterwards.',
+                 'Keep the robot powered on and do not unplug it until flashing finishes.']
+        if self._repo:
+            where = self._repo.replace(os.path.expanduser('~'), '~', 1)
+            notes.insert(0, f'The firmware is built from {where} at {self.tag} with compile_and_upload.py '
+                            '(the checkout is restored afterwards).')
+        return notes
 
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
         """
-        Flash the given boards with REx_firmware_updater.
+        Flash the given boards with REx_firmware_updater, or from the release tag's source.
 
         Args:
             items: The boards to flash.
@@ -234,6 +373,11 @@ class FirmwareUpdater(Updater):
         Returns:
             True if every board flashed and verified.
         """
+        if self._repo:
+            # Its own process, as REx_firmware_updater is: it stops and restarts the server itself
+            return run_command([sys.executable, '-m', 'stretch4_install.updaters.firmware_source',
+                                '--repo', self._repo, '--tag', self.tag, *[i.key for i in items]],
+                               log, interactive=True)
         tool = shutil.which('REx_firmware_updater')
         if tool is None:
             log(BODY_MISSING)

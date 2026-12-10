@@ -1,14 +1,23 @@
-"""stretch_update_ros_workspace: the ROS 2 workspace (~/ament_ws) and its repos."""
+"""
+stretch_update_ros_workspace: the ROS 2 workspace (~/ament_ws) and its repos.
+
+With --tag, each hello-robot repo in the .repos file is checked out at that release tag
+instead. A later run without --tag puts repos sitting at a release tag back on their
+.repos branch.
+"""
 
 from __future__ import annotations
 
 import os
 import re
 import shlex
+from concurrent.futures import ThreadPoolExecutor
 
 from stretch4_install.paths import factory_os_dir
+from stretch4_install.releases import GITHUB_ORG, org_repo_name, remote_tag_sha, sort_tags
 from stretch4_install.updaters import gitutil
 from stretch4_install.updaters.base import (
+    STATUS_ERROR,
     STATUS_INFO,
     STATUS_MISSING,
     STATUS_OK,
@@ -73,6 +82,21 @@ def read_repos_file(path: str) -> dict[str, dict[str, str]]:
     return repos
 
 
+def release_tag_at_head(repo: str) -> str | None:
+    """
+    The release tag a repo's checkout is at, if any.
+
+    Args:
+        repo: Path of the repo.
+
+    Returns:
+        The newest release tag pointing at HEAD, or None.
+    """
+    _, out = gitutil.git(repo, 'tag', '--points-at', 'HEAD')
+    tags = sort_tags(out.split())
+    return tags[0] if tags else None
+
+
 class RosWorkspaceUpdater(Updater):
     """Creates the ROS 2 workspace, or pulls its repos and rebuilds it."""
 
@@ -95,6 +119,8 @@ class RosWorkspaceUpdater(Updater):
         super().__init__()
         self.ws = ws or workspace_dir()
         self.repos_file = str(factory_os_dir() / REPOS_FILE)
+        # The .repos file as the latest check read it
+        self._expected: dict[str, dict[str, str]] = {}
 
     @property
     def src(self) -> str:
@@ -110,6 +136,10 @@ class RosWorkspaceUpdater(Updater):
         """
         Check that the workspace exists, that it has every repo in the .repos file, and
         whether its repos are behind their remotes.
+
+        A repo left at a release tag by --tag is reported as an update that checks out
+        its .repos branch again. With a tag, checks the repos against that release
+        instead (see _check_tag()).
 
         Returns:
             The check result.
@@ -132,6 +162,9 @@ class RosWorkspaceUpdater(Updater):
         except OSError as e:
             expected = {}
             result.warnings.append(f'Could not read {self.repos_file}: {e}')
+        self._expected = expected
+        if self.tag:
+            return self._check_tag(result)
 
         statuses = gitutil.statuses(gitutil.repos_in(self.src))
         present = {s['name'] for s in statuses}
@@ -139,12 +172,19 @@ class RosWorkspaceUpdater(Updater):
             item = UpdateItem(key=s['name'], name=s['name'], status=STATUS_INFO, group=GROUP_REPOS,
                               installed=f'{s["branch"] or "@"} {s["sha"]}'.strip(),
                               detail=s['detail'] or s['status'], needs_terminal=True)
+            release = release_tag_at_head(s['path']) if s['status'] == gitutil.GIT_DETACHED else None
             if s['status'] in gitutil.GIT_NEEDS_PULL:
                 item.status = STATUS_UPDATE
                 item.action = 'Git Pull'
             elif s['status'] == gitutil.GIT_OK:
                 item.status = STATUS_OK
                 item.detail = ''
+            elif release and expected.get(s['name'], {}).get('version'):
+                branch = expected[s['name']]['version']
+                item.status = STATUS_UPDATE
+                item.action = 'Checkout'
+                item.available = branch
+                item.detail = f'at release {release}: check out {branch} again'
             if s['dirty']:
                 item.detail = (item.detail + '; ' if item.detail else '') + 'uncommitted changes'
             result.items.append(item)
@@ -159,6 +199,69 @@ class RosWorkspaceUpdater(Updater):
         if unreachable:
             result.warnings.append("Couldn't reach the remote of: " + ', '.join(unreachable))
             result.complete = False
+        return result
+
+    def _check_tag(self, result: CheckResult) -> CheckResult:
+        """
+        Check the workspace's repos against release tag self.tag.
+
+        Each hello-robot repo in the .repos file should be checked out at the tag. Other
+        repos (e.g. third-party forks) aren't tagged, so they're left on their .repos
+        branch, and repos the .repos file doesn't list are left as they are.
+
+        Args:
+            result: The result so far, holding the workspace item and any warnings.
+
+        Returns:
+            The check result.
+        """
+        expected = self._expected
+        present = {s['name']: s for s in gitutil.statuses(gitutil.repos_in(self.src))}
+        tagged = {name: org_repo_name(spec.get('url', '')) for name, spec in expected.items()}
+        tagged = {name: repo for name, repo in tagged.items() if repo}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            shas = dict(zip(tagged, pool.map(lambda n: remote_tag_sha(expected[n]['url'], self.tag), tagged)))
+
+        for name, spec in expected.items():
+            s = present.get(name)
+            item = UpdateItem(key=name, name=name, status=STATUS_OK, group=GROUP_REPOS, available=self.tag,
+                              installed=f'{s["branch"] or "@"} {s["sha"]}'.strip() if s else '',
+                              needs_terminal=True)
+            if name not in tagged:
+                item.available = spec.get('version', '')
+                if s:
+                    item.status = STATUS_INFO
+                    item.detail = f'not a {GITHUB_ORG} repo, so not tagged: left as it is'
+                else:
+                    item.status, item.action = STATUS_MISSING, 'Clone'
+                    item.detail = f'not a {GITHUB_ORG} repo, so not tagged: cloned at {item.available}'
+                result.items.append(item)
+                continue
+            reachable, sha = shas[name]
+            if not reachable:
+                item.status = STATUS_ERROR
+                item.detail = f'could not reach {spec["url"]}'
+                result.complete = False
+            elif not sha:
+                item.status = STATUS_ERROR
+                item.detail = f'{tagged[name]} has no tag {self.tag}'
+            elif s is None:
+                item.status, item.action = STATUS_MISSING, 'Clone'
+                item.detail = f'in {REPOS_FILE} but not in the workspace'
+            else:
+                _, head = gitutil.git(s['path'], 'rev-parse', 'HEAD')
+                if head != sha:
+                    item.status, item.action = STATUS_UPDATE, 'Checkout'
+                    if s['dirty']:
+                        item.detail = 'uncommitted changes'
+            result.items.append(item)
+
+        for name, s in present.items():
+            if name not in expected:
+                result.items.append(UpdateItem(
+                    key=name, name=name, status=STATUS_INFO, group=GROUP_REPOS,
+                    installed=f'{s["branch"] or "@"} {s["sha"]}'.strip(),
+                    detail=f'not in {REPOS_FILE}: left as it is'))
         return result
 
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
@@ -180,6 +283,10 @@ class RosWorkspaceUpdater(Updater):
         """
         Create the workspace, or clone and pull its repos, then install dependencies and rebuild.
 
+        Repos at a release tag are checked out on their .repos branch before the pull. With
+        a tag, moves the repos to that release instead (see _apply_tag()), including right
+        after creating the workspace.
+
         Args:
             items: Items from the latest check() to install.
             log: Called with each line of progress output.
@@ -193,13 +300,25 @@ class RosWorkspaceUpdater(Updater):
             # stretch_install_new_user collects every tool's log in its own log folder
             if os.environ.get('STRETCH_INSTALL_LOGDIR'):
                 cmd += ['-l', os.environ['STRETCH_INSTALL_LOGDIR']]
-            return run_command(cmd, log, interactive=True)
+            created = run_command(cmd, log, interactive=True)
+            if not created or not self.tag:
+                return created
+            # The new workspace has each repo's .repos branch: move them to the release
+            items = self.check().pending()
+        if self.tag:
+            return self._apply_tag(items, log)
 
         ok = True
         expected = read_repos_file(self.repos_file) if os.path.isfile(self.repos_file) else {}
         for item in items:
             path = os.path.join(self.src, item.name)
-            if item.action == 'Clone':
+            if item.action == 'Checkout':
+                # Back from a release tag to the repo's branch, then pull it as usual
+                ok &= run_command(['git', 'checkout', item.available], log, cwd=path, env=gitutil.GIT_ENV)
+                ok &= run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                ok &= run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+            elif item.action == 'Clone':
                 spec = expected[item.name]
                 cmd = ['git', 'clone', '--recurse-submodules', spec['url'], path]
                 if spec.get('version'):
@@ -211,6 +330,37 @@ class RosWorkspaceUpdater(Updater):
                                   env=gitutil.GIT_ENV)
         if not ok:
             log('Not rebuilding: a repo failed to update.')
+            return False
+        return self.rebuild(log)
+
+    def _apply_tag(self, items: list[UpdateItem], log: Log) -> bool:
+        """
+        Clone or check out the given repos at release tag self.tag, then rebuild.
+
+        Args:
+            items: Items from the latest _check_tag() to install.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every repo moved to the release and the rebuild succeeded.
+        """
+        ok = True
+        for item in items:
+            path = os.path.join(self.src, item.name)
+            spec = self._expected[item.name]
+            if item.action == 'Clone':
+                # item.available is the tag, or the .repos branch of a repo that isn't tagged
+                ok &= run_command(['git', 'clone', '--recurse-submodules', '--branch', item.available, spec['url'],
+                                   path], log, env=gitutil.GIT_ENV)
+            elif item.action == 'Checkout':
+                ok &= run_command(['git', 'fetch', 'origin', 'tag', self.tag, '--no-tags'], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+                ok &= run_command(['git', '-c', 'advice.detachedHead=false', 'checkout', self.tag], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+                ok &= run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+        if not ok:
+            log(f'Not rebuilding: a repo failed to move to {self.tag}.')
             return False
         return self.rebuild(log)
 

@@ -10,8 +10,10 @@ from stretch4_install.updaters import gitutil, python_packages
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     EXIT_UPDATES,
+    STATUS_ERROR,
     STATUS_INFO,
     STATUS_MISSING,
+    STATUS_OK,
     STATUS_OPTIONAL,
     STATUS_UPDATE,
     UpdateItem,
@@ -62,7 +64,8 @@ def test_normalize() -> None:
     assert normalize('Hello_Robot.Stretch4--Body') == BODY
 
 
-def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None):
+def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None,
+              revisions: dict[str, tuple[str, str]] | None = None):
     """
     Run a check with an editable urdf, an outdated body, and two Stretch 4 repos on GitHub.
 
@@ -70,6 +73,7 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
         tmp_path: Empty folder used as ~/repos.
         pypi: Latest PyPI version per package; missing or None means PyPI has none.
         repos: The repo statuses gitutil.statuses returns.
+        revisions: Packages installed from git, as installed_git_revisions() returns them.
 
     Returns:
         A tuple of the updater and its check result.
@@ -85,6 +89,7 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
 
     updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
     with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value=revisions or {}), \
             mock.patch.object(python_packages, 'github_repos', return_value=github), \
             mock.patch.object(python_packages, 'pypi_info', side_effect=info), \
             mock.patch.object(gitutil, 'statuses', return_value=repos or []):
@@ -194,3 +199,110 @@ def test_apply_reports_failure(tmp_path: Path) -> None:
     item = UpdateItem(key=BODY, name=BODY, status=STATUS_UPDATE, group=GROUP_PACKAGES, action='Install')
     with mock.patch.object(python_packages, 'run_command', return_value=False):
         assert not updater.apply([item], print)
+
+
+TAG = 'v2026.12.9_1'
+INSTALL = 'hello-robot-stretch4-install'
+TRAY = 'hello-robot-stretch4-tray'
+KINEMATICS = 'hello-robot-stretch4-kinematics'
+
+
+def test_release_install_goes_back_to_pypi(tmp_path: Path) -> None:
+    """
+    A package built from a release tag is reinstalled from PyPI, even at the same version string,
+    which pip would otherwise keep.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater, result = run_check(tmp_path, {BODY: '2026.1.1'}, revisions={BODY: (TAG, 'abc')})
+    body = next(i for i in result.items if i.key == BODY)
+    assert (body.status, body.action, body.available) == (STATUS_UPDATE, 'Install', '2026.1.1')
+    assert TAG in body.detail
+
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([body], print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls[0] == [sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', BODY]
+    assert calls[1] == [sys.executable, '-m', 'pip', 'install', '--upgrade', BODY]
+
+
+def run_tag_check(tmp_path: Path, tag_shas: dict[str, tuple[bool, str]]):
+    """
+    Check against release TAG with an outdated body, an editable urdf, and stretch4_install already at TAG.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        tag_shas: What looking up the tag returns per repo name; others have it at 'tagsha'.
+
+    Returns:
+        A tuple of the updater and its check result.
+    """
+    installed = {BODY: (BODY, '2026.1.1', None), URDF: (URDF, '2026.1.1', str(tmp_path / 'stretch4_urdf')),
+                 INSTALL: (INSTALL, '2026.12.8', None)}
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
+    updater.tag = TAG
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={INSTALL: (TAG, 'tagsha')}), \
+            mock.patch.object(python_packages, 'remote_tag_sha',
+                              side_effect=lambda url, tag: tag_shas.get(url.rsplit('/', 1)[1], (True, 'tagsha'))), \
+            mock.patch.object(python_packages, 'pypi_info') as pypi, \
+            mock.patch.object(gitutil, 'statuses') as statuses:
+        result = updater.check()
+    pypi.assert_not_called()
+    statuses.assert_not_called()
+    return updater, result
+
+
+def test_tag_check_classifies_core_packages(tmp_path: Path) -> None:
+    """
+    With a tag, each core package is compared with the release: editable installs are left alone,
+    and a repo without the tag, or unreachable, is a problem.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    _, result = run_tag_check(tmp_path, {'stretch4_tray': (True, ''), 'stretch4_kinematics': (False, '')})
+    items = {i.key: i for i in result.items}
+    assert set(items) == set(python_packages.CORE_PACKAGES)
+    assert (items[BODY].status, items[BODY].action, items[BODY].available) == (STATUS_UPDATE, 'Install', TAG)
+    assert items[URDF].status == STATUS_INFO and not items[URDF].action
+    assert items[INSTALL].status == STATUS_OK
+    assert items[TRAY].status == STATUS_ERROR and 'no tag' in items[TRAY].detail
+    assert items[KINEMATICS].status == STATUS_ERROR
+    assert items['hello-robot-stretch4-flying-gripper'].status == STATUS_MISSING
+    assert not result.complete
+
+
+def test_tag_apply_builds_from_the_tag(tmp_path: Path) -> None:
+    """
+    Applying a tag force-reinstalls the packages from it without dependencies, then installs them by
+    name to add any new dependency.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater, result = run_tag_check(tmp_path, {})
+    items = [i for i in result.pending() if i.key in (BODY, INSTALL, TRAY)]
+    assert [i.key for i in items] == [BODY, TRAY]
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply(items, print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls[0] == [sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps',
+                        f'{BODY} @ git+https://github.com/hello-robot/stretch4_body@{TAG}',
+                        f'{TRAY} @ git+https://github.com/hello-robot/stretch4_tray@{TAG}']
+    assert calls[1] == [sys.executable, '-m', 'pip', 'install', BODY, TRAY]
+    assert any('compiled' in n for n in updater.install_notes(items))
+
+    with mock.patch.object(python_packages, 'run_command', return_value=False) as run:
+        assert not updater.apply(items, print)
+    assert run.call_count == 1

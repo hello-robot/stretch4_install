@@ -312,3 +312,106 @@ def test_stretch_update_invalid_flags(argv: list[str]) -> None:
             mock.patch.object(cli, '_run_each') as run_each, pytest.raises(SystemExit):
         cli.stretch_update()
     run_each.assert_not_called()
+
+
+TAG = 'v2026.12.9_1'
+
+
+@pytest.mark.parametrize('argv, extra', [
+    (['--tag', TAG], ['--auto_install', '--tag', TAG]),
+    (['--tag', TAG, '--yes'], ['--auto_install', '--tag', TAG, '--yes']),
+])
+def test_stretch_update_tag_runs_every_tool_with_it(argv: list[str], extra: list[str]) -> None:
+    """
+    stretch_update --tag installs the release by running every tool with --auto_install --tag.
+
+    Args:
+        argv: stretch_update's arguments.
+        extra: The arguments each tool should get.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(sys, 'argv', ['stretch_update', *argv]), \
+            mock.patch('stretch4_install.releases.list_release_tags', return_value=[TAG]), \
+            mock.patch.object(cli, '_run_each', return_value=(0, [])) as run_each:
+        assert cli.stretch_update() == 0
+    commands, passed = run_each.call_args.args[:2]
+    assert commands[0] == 'stretch_update_python_packages'   # stretch4_install moves to the release first
+    assert passed == extra
+
+
+@pytest.mark.parametrize('tag, tags', [('v2026.12.9_2', [TAG]), ('main', [TAG]), (TAG, OSError('offline'))])
+def test_stretch_update_unknown_tag_installs_nothing(tag: str, tags: list[str] | Exception,
+                                                     capsys: pytest.CaptureFixture) -> None:
+    """
+    A tag that isn't a release, or that can't be confirmed as one, installs nothing.
+
+    Args:
+        tag: The requested tag.
+        tags: The releases on GitHub, or the error listing them raises.
+        capsys: Pytest's output capture.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(sys, 'argv', ['stretch_update', '--tag', tag]), \
+            mock.patch('stretch4_install.releases.list_release_tags', side_effect=[tags]
+                       if not isinstance(tags, Exception) else tags), \
+            mock.patch.object(cli, '_run_each') as run_each:
+        assert cli.stretch_update() == 1
+    run_each.assert_not_called()
+    assert capsys.readouterr().out.strip()
+
+
+def test_stretch_update_list_tags(capsys: pytest.CaptureFixture) -> None:
+    """
+    --list-tags prints the releases newest first, and exits 1 when GitHub can't be reached.
+
+    Args:
+        capsys: Pytest's output capture.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(sys, 'argv', ['stretch_update', '--list-tags']), \
+            mock.patch('stretch4_install.releases.list_release_tags', return_value=['v2026.12.9_2', TAG]):
+        assert cli.stretch_update() == 0
+    assert capsys.readouterr().out.split() == ['v2026.12.9_2', TAG]
+    with mock.patch.object(sys, 'argv', ['stretch_update', '--list-tags']), \
+            mock.patch('stretch4_install.releases.list_release_tags', side_effect=OSError('offline')):
+        assert cli.stretch_update() == 1
+
+
+@pytest.mark.parametrize('argv', [['--tag', TAG, '--auto_install'], ['--list-tags', '--yes'],
+                                  ['--tag', TAG, '--list-tags']])
+def test_stretch_update_invalid_tag_flags(argv: list[str]) -> None:
+    """
+    --tag and --list-tags don't combine with other modes, and --list-tags doesn't take --yes.
+
+    Args:
+        argv: stretch_update's arguments.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(sys, 'argv', ['stretch_update', *argv]), \
+            mock.patch.object(cli, '_run_each') as run_each, pytest.raises(SystemExit):
+        cli.stretch_update()
+    run_each.assert_not_called()
+
+
+def test_tool_tag_is_set_before_check() -> None:
+    """
+    A tool's --tag reaches the updater before it checks, and a non-release tag is refused.
+
+    Returns:
+        None.
+    """
+    updater = FakeUpdater([ok_item()])
+    with mock.patch.object(updater, 'check', wraps=lambda: (setattr(updater, 'seen', updater.tag),
+                                                            updater.result)[1]):
+        assert run_cli(updater, ['--check', '--tag', TAG]) == EXIT_UP_TO_DATE
+    assert updater.seen == TAG
+    with pytest.raises(SystemExit):
+        run_cli(FakeUpdater([ok_item()]), ['--check', '--tag', 'main'])

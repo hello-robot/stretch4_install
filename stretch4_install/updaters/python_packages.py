@@ -1,4 +1,9 @@
-"""stretch_update_python_packages: Stretch 4 pip packages and the git repos in ~/repos."""
+"""
+stretch_update_python_packages: Stretch 4 pip packages and the git repos in ~/repos.
+
+With --tag, the core packages are built from that release tag of their GitHub repos
+instead. A later run without --tag reinstalls them from PyPI.
+"""
 
 from __future__ import annotations
 
@@ -8,11 +13,19 @@ import re
 import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from importlib.metadata import distributions
+from importlib.metadata import Distribution, distributions
 
 from stretch4_install.paths import home_path
+from stretch4_install.releases import (
+    is_release_tag,
+    package_repo,
+    package_requirement,
+    remote_tag_sha,
+    repo_url,
+)
 from stretch4_install.updaters import gitutil
 from stretch4_install.updaters.base import (
+    STATUS_ERROR,
     STATUS_INFO,
     STATUS_MISSING,
     STATUS_OK,
@@ -138,6 +151,46 @@ def _editable_path(dist) -> str | None:
     return None
 
 
+def _git_install(dist: Distribution) -> tuple[str, str] | None:
+    """
+    The git revision a package was built from, for installs from a git URL.
+
+    Args:
+        dist: An importlib.metadata Distribution.
+
+    Returns:
+        A tuple of the requested revision (e.g. a tag) and the commit it resolved to,
+        or None if the package was not installed from git.
+    """
+    try:
+        vcs = json.loads(dist.read_text('direct_url.json') or '{}').get('vcs_info') or {}
+    except Exception:
+        return None
+    if vcs.get('vcs') != 'git':
+        return None
+    return vcs.get('requested_revision') or '', vcs.get('commit_id') or ''
+
+
+def installed_git_revisions() -> dict[str, tuple[str, str]]:
+    """
+    Find the installed Stretch 4 packages that were built from a git URL.
+
+    Returns:
+        A mapping from normalized name to (requested revision, commit). The first install
+        found wins, as in installed_packages().
+    """
+    out, seen = {}, set()
+    for dist in distributions():
+        key = normalize((dist.metadata.get('Name') or '').strip())
+        if not key.startswith(PIP_PREFIX) or key in seen:
+            continue
+        seen.add(key)
+        rev = _git_install(dist)
+        if rev is not None:
+            out[key] = rev
+    return out
+
+
 def installed_packages() -> dict[str, tuple[str, str, str | None]]:
     """
     Find the installed Stretch 4 packages.
@@ -197,17 +250,25 @@ class PythonPackagesUpdater(Updater):
         self.repos_dir = repos_dir or home_path('repos')
         self._clone_urls: dict[str, str] = {}
         self._repo_paths: dict[str, str] = {}
+        # Packages built from a release tag that the latest check reports, to reinstall from PyPI
+        self._from_release: set[str] = set()
 
     def check(self) -> CheckResult:
         """
         Compare installed packages with PyPI, check ~/repos against their remotes, and
         list public Stretch 4 packages and repos that aren't installed.
 
+        With a tag, checks the core packages against that release instead (see _check_tag()).
+
         Returns:
             The check result.
         """
+        if self.tag:
+            return self._check_tag()
         result = CheckResult()
         installed = installed_packages()
+        revisions = installed_git_revisions()
+        self._from_release = set()
         repo_paths = gitutil.repos_in(self.repos_dir)
 
         with ThreadPoolExecutor(max_workers=16) as pool:
@@ -240,6 +301,13 @@ class PythonPackagesUpdater(Updater):
                 item.status = STATUS_INFO
                 item.detail = f'editable install from {where}'
                 editable_dirs[os.path.realpath(local)] = display
+            elif is_release_tag(revisions.get(key, ('', ''))[0]):
+                # Installed by stretch_update --tag; going back to the latest means PyPI's version
+                item.status = STATUS_UPDATE
+                item.available = info['version'] if info else ''
+                item.action = 'Install'
+                item.detail = f'built from release {revisions[key][0]}: reinstall from PyPI'
+                self._from_release.add(display)
             elif info and info['version'] and is_newer(info['version'], version):
                 item.status = STATUS_UPDATE
                 item.available = info['version']
@@ -297,9 +365,96 @@ class PythonPackagesUpdater(Updater):
                                            detail=r['description'], group=GROUP_AVAILABLE_GIT, action='Clone'))
         return result
 
+    def _check_tag(self) -> CheckResult:
+        """
+        Check the core packages against release tag self.tag.
+
+        A package is current when it was installed from that tag and the tag still points
+        at the commit it was built from. Editable installs are reported but not replaced,
+        and ~/repos is not checked.
+
+        Returns:
+            The check result.
+        """
+        result = CheckResult()
+        installed = installed_packages()
+        revisions = installed_git_revisions()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            tag_shas = dict(zip(CORE_PACKAGES, pool.map(
+                lambda p: remote_tag_sha(repo_url(package_repo(p)), self.tag), CORE_PACKAGES)))
+
+        for package in CORE_PACKAGES:
+            key = normalize(package)
+            _, version, local = installed.get(key, (package, '', None))
+            rev, commit = revisions.get(key, ('', ''))
+            reachable, sha = tag_shas[package]
+            item = UpdateItem(key=package, name=package, status=STATUS_UPDATE, available=self.tag,
+                              installed=f'{version} ({rev})' if version and rev else version,
+                              group=GROUP_PACKAGES, action='Install')
+            if local:
+                where = local.replace(os.path.expanduser('~'), '~', 1)
+                item.status, item.action = STATUS_INFO, ''
+                item.detail = f'editable install from {where}, not replaced: check out {self.tag} there'
+            elif not reachable:
+                item.status, item.action = STATUS_ERROR, ''
+                item.detail = f'could not reach {repo_url(package_repo(package))}'
+                result.complete = False
+            elif not sha:
+                item.status, item.action = STATUS_ERROR, ''
+                item.detail = f'{package_repo(package)} has no tag {self.tag}'
+            elif rev == self.tag and commit == sha:
+                item.status, item.action = STATUS_OK, ''
+            elif not version:
+                item.status = STATUS_MISSING
+                item.detail = 'required, not installed'
+            result.items.append(item)
+        return result
+
+    def install_notes(self, items: list[UpdateItem]) -> list[str]:
+        """
+        Warn that installing a release builds the packages from source.
+
+        Args:
+            items: The items about to be installed.
+
+        Returns:
+            Lines to show before the confirmation prompt.
+        """
+        if self.tag:
+            return [f'The packages are built from release {self.tag} on GitHub; stretch4_body and '
+                    'stretch4_pyhesai_wrapper are compiled, which takes a while.']
+        return []
+
+    def _apply_tag(self, items: list[UpdateItem], log: Log) -> bool:
+        """
+        Install the given core packages from release tag self.tag.
+
+        Args:
+            items: Items from the latest _check_tag() to install.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every package installed.
+        """
+        packages = [i.name for i in items if i.group == GROUP_PACKAGES]
+        if not packages:
+            return True
+        # pip keeps an installed package whose version string matches the tag's build, so
+        # force the reinstall; --no-deps stops it reinstalling every dependency as well
+        requirements = [package_requirement(p, self.tag) for p in packages]
+        if not run_command([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', *requirements],
+                           log, env=pip_env()):
+            return False
+        # Add any dependency the tagged code needs; the packages themselves are now satisfied
+        return run_command([sys.executable, '-m', 'pip', 'install', *packages], log, env=pip_env())
+
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
         """
         Install packages with one pip call, then pull and clone repos.
+
+        Packages built from a release tag are first reinstalled from PyPI, since pip would
+        keep them when PyPI has the same version string. With a tag, installs from that
+        release instead (see _apply_tag()).
 
         Args:
             items: Items from the latest check() to install.
@@ -308,8 +463,14 @@ class PythonPackagesUpdater(Updater):
         Returns:
             True if every install succeeded.
         """
+        if self.tag:
+            return self._apply_tag(items, log)
         ok = True
         packages = [i.name for i in items if i.group in (GROUP_PACKAGES, GROUP_AVAILABLE_PIP)]
+        from_release = [p for p in packages if p in self._from_release]
+        if from_release:
+            ok &= run_command([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', *from_release],
+                              log, env=pip_env())
         if packages:
             # One resolver run, so the packages' pins on each other are satisfied together
             ok &= run_command([sys.executable, '-m', 'pip', 'install', '--upgrade', *packages], log, env=pip_env())

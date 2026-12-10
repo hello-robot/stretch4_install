@@ -9,6 +9,7 @@ on that, so each tool supports the same modes:
     --check --json   The same as JSON, for stretch_system_check
     --auto_install   List what will be installed and ask before installing (the default)
     --yes            Install without asking
+    --tag TAG        Check or install release TAG instead of the latest versions
 """
 
 from __future__ import annotations
@@ -143,9 +144,14 @@ class Updater:
         """
         Initialize the updater. Subclasses that need state call this first.
 
+        Attributes:
+            tag: The release tag to check or install (stretch_update --tag), or None for
+                the latest versions. Set by run_cli() before check() is called.
+
         Returns:
             None.
         """
+        self.tag: str | None = None
 
     def check(self) -> CheckResult:
         """
@@ -377,6 +383,9 @@ def build_parser(updater: Updater) -> argparse.ArgumentParser:
     parser.add_argument('--only', nargs='+', metavar='KEY',
                         help='Install only these items (keys as listed by --check --json), '
                              'including optional ones')
+    parser.add_argument('--tag', metavar='TAG',
+                        help='Check or install release TAG (e.g. v2026.12.9_1, see stretch_update --list-tags) '
+                             'instead of the latest versions')
     return parser
 
 
@@ -446,6 +455,11 @@ def run_cli(updater: Updater, argv: Sequence[str] | None = None) -> int:
         parser.error('--json is only valid with --check')
     if args.check and args.yes:
         parser.error('--yes installs; it cannot be combined with --check')
+    if args.tag is not None:
+        from stretch4_install.releases import is_release_tag
+        if not is_release_tag(args.tag):
+            parser.error(f'--tag {args.tag}: release tags look like v2026.12.9_1')
+        updater.tag = args.tag
 
     if not args.json:
         print(f'Checking {updater.title.lower()}...')
