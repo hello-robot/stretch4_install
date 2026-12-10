@@ -65,6 +65,12 @@ This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also ta
 
 To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, and repos at a release tag are checked out on their `.repos` branch again.
 
+## Services that are installed but not running
+
+When a service is installed and enabled but not running (stopped, or failed after repeated crashes), `stretch_update_services --check` and `stretch_system_check` warn about it and show the command that starts it. Running `stretch_update_services` asks to start it, and starts it again instead of reinstalling it. The Stretch tray runs only in a desktop session, so a stopped tray is not flagged when you are connected only over SSH.
+
+If a service stops again right after it starts, see why with `systemctl --user status <unit>` for the Stretch Body Server daemon and the tray, `systemctl status <unit>` for the zenoh router, or `REx_ptp_manager --status` for lidar PTP time sync.
+
 ## Power configuration and power board firmware
 
 The robot power configuration routes the computer's shutdown, reboot and sleep through the robot's power board. It requires power board firmware `hello_pimu2_v0.1.38p13` or newer. With older firmware, `stretch_update_services` reports a problem and does not apply the power configuration. Update the firmware first:

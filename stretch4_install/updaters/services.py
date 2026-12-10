@@ -42,6 +42,9 @@ KEY_PTP = 'lidar_ptp'
 KEY_POWER = 'power_config'
 KEY_POWER_FIRMWARE = 'power_firmware'
 
+# Action of an item whose service is installed and enabled but not running
+ACTION_START = 'Start'
+
 
 def parse_firmware_version(version: str) -> tuple[int, int, int, int] | None:
     """
@@ -111,6 +114,76 @@ def unit_state(unit: str, user: bool = False) -> tuple[str, str]:
     return enabled or 'not-found', active or 'unknown'
 
 
+def graphical_session_active() -> bool:
+    """
+    Whether this user has a desktop session, which the Stretch tray needs to run.
+
+    Returns:
+        True if the user's graphical-session.target is active.
+    """
+    _, active = _systemctl('is-active', 'graphical-session.target', user=True)
+    return active == 'active'
+
+
+def start_command(units: list[str] | tuple[str, ...], user: bool = False) -> str:
+    """
+    The command that starts installed units, shown to the user.
+
+    Args:
+        units: The unit names.
+        user: The units are the user's services instead of system services.
+
+    Returns:
+        The command line.
+    """
+    return ('systemctl --user' if user else 'sudo systemctl') + ' restart ' + ' '.join(units)
+
+
+def mark_not_running(item: UpdateItem, units: list[str] | tuple[str, ...], state: str, user: bool = False) -> None:
+    """
+    Report an installed and enabled service that isn't running, and offer to start it.
+
+    STATUS_UPDATE makes --auto_install offer to start it, and makes stretch_system_check warn.
+
+    Args:
+        item: The service's item.
+        units: The units that should be running.
+        state: What systemctl is-active reports, e.g. 'inactive' or 'failed'.
+        user: The units are the user's services instead of system services.
+
+    Returns:
+        None.
+    """
+    item.status = STATUS_UPDATE
+    item.action = ACTION_START
+    item.available = 'active'
+    item.detail = (f'installed but {state}: start it with stretch_update_services or '
+                   f'{start_command(units, user)}')
+
+
+def start_units(units: list[str] | tuple[str, ...], log: Log, user: bool = False) -> bool:
+    """
+    Start installed units, clearing a failed state that would block the start.
+
+    Args:
+        units: The unit names.
+        log: Called with each line of progress output.
+        user: The units are the user's services instead of system services.
+
+    Returns:
+        True if every unit started.
+    """
+    prefix = ['systemctl', '--user'] if user else ['sudo', 'systemctl']
+    # A unit that hit its start limit refuses to start until reset-failed; it fails harmlessly otherwise
+    run_command([*prefix, 'reset-failed', *units], lambda _line: None, interactive=not user)
+    if not run_command([*prefix, 'restart', *units], log, interactive=not user):
+        return False
+    inactive = [u for u in units if unit_state(u, user=user)[1] != 'active']
+    for unit in inactive:
+        log(f'{unit} did not stay running: see {"systemctl --user" if user else "systemctl"} status {unit}')
+    return not inactive
+
+
 def render_zenoh_unit(user: str, home: str) -> str:
     """
     Render the zenoh router unit as stretch_install_zenoh_router.sh installs it.
@@ -127,13 +200,14 @@ def render_zenoh_unit(user: str, home: str) -> str:
 
 
 class ServicesUpdater(Updater):
-    """Installs the robot's background services and power configuration."""
+    """Installs the robot's background services and power configuration, and starts stopped services."""
 
     name = 'services'
     command = 'stretch_update_services'
     title = 'Services'
     description = ('Install and update the robot\'s background services: the Stretch Body Server daemon, the '
-                   'Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration.')
+                   'Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration. '
+                   'Services that are installed but not running are started.')
 
     def __init__(self) -> None:
         """
@@ -191,8 +265,12 @@ class ServicesUpdater(Updater):
         item.installed = f'{enabled}, {active}'
         if enabled == 'enabled':
             if active != 'active':
-                item.status = STATUS_INFO
-                item.detail = f'installed but {active}: see systemctl --user status {unit}'
+                if key == KEY_TRAY and not graphical_session_active():
+                    # The tray runs only in a desktop session, e.g. not over SSH
+                    item.status = STATUS_INFO
+                    item.detail = 'starts with the desktop session'
+                else:
+                    mark_not_running(item, (unit,), active, user=True)
             return item
         if shutil.which(tool) is None:
             item.status = STATUS_ERROR
@@ -223,8 +301,12 @@ class ServicesUpdater(Updater):
         if installed is not None:
             owner = re.search(r'^User=(\S+)', installed, re.M)
             if owner and owner.group(1) != self.user:
-                # One router serves every user; another user's install is fine
-                item.detail = f'runs as {owner.group(1)}'
+                # One router serves every user; another user's install is fine, if it runs
+                if enabled == 'enabled' and active != 'active':
+                    mark_not_running(item, (ZENOH_UNIT,), active)
+                    item.detail += f' (it runs as {owner.group(1)})'
+                else:
+                    item.detail = f'runs as {owner.group(1)}'
                 return item
 
         if not os.path.isfile(os.path.join(self.home, 'ament_ws', 'install', 'setup.bash')):
@@ -240,6 +322,9 @@ class ServicesUpdater(Updater):
         elif enabled != 'enabled':
             item.status = STATUS_UPDATE
             item.detail = 'installed but not enabled'
+        elif active != 'active':
+            mark_not_running(item, (ZENOH_UNIT,), active)
+            return item
         if item.status != STATUS_OK:
             item.action = 'Install'
         return item
@@ -256,9 +341,10 @@ class ServicesUpdater(Updater):
         states = {u: unit_state(u) for u in PTP_UNITS}
         item.installed = ', '.join(f'{u.split(".")[0]}: {e}/{a}' for u, (e, a) in states.items())
         if all(e == 'enabled' for e, _ in states.values()):
-            if any(a != 'active' for _, a in states.values()):
-                item.status = STATUS_INFO
-                item.detail = 'installed but not running: see REx_ptp_manager --status'
+            stopped = [u for u, (_, a) in states.items() if a != 'active']
+            if stopped:
+                mark_not_running(item, PTP_UNITS, '/'.join(sorted({states[u][1] for u in stopped})))
+                item.detail += ' (REx_ptp_manager --status shows why it stopped)'
             return item
         if shutil.which('REx_ptp_manager') is None:
             item.status = STATUS_ERROR
@@ -340,6 +426,20 @@ class ServicesUpdater(Updater):
                            'update it with stretch_update_firmware')
         return item
 
+    @staticmethod
+    def _units(key: str) -> tuple[str, ...]:
+        """
+        The systemd units behind an item.
+
+        Args:
+            key: The item's key.
+
+        Returns:
+            The unit names.
+        """
+        return {KEY_SERVER: ('stretch_body_server.service',), KEY_TRAY: ('stretch_tray.service',),
+                KEY_ZENOH: (ZENOH_UNIT,), KEY_PTP: PTP_UNITS}[key]
+
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
         Warn about installs that need sudo or a new login.
@@ -355,6 +455,9 @@ class ServicesUpdater(Updater):
             notes.append('System services are installed with sudo.')
         if any(i.key == KEY_POWER for i in items):
             notes.append('Log out and back in afterwards to see the Robot Power Off menu.')
+        stopped = [i.name for i in items if i.action == ACTION_START]
+        if stopped:
+            notes.append(f'Installed but not running, so they will be started: {", ".join(stopped)}.')
         return notes
 
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
@@ -370,7 +473,9 @@ class ServicesUpdater(Updater):
         """
         ok = True
         for item in items:
-            if item.key == KEY_SERVER:
+            if item.action == ACTION_START:
+                ok &= start_units(self._units(item.key), log, user=item.group == GROUP_USER)
+            elif item.key == KEY_SERVER:
                 ok &= run_command(['stretch_body_server', '--daemon'], log)
                 # Some stretch_body_server versions exit 0 without installing when the user isn't
                 # in an active 'users' group, so check that the unit file was written
