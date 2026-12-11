@@ -165,3 +165,4 @@ def test_install_asks_the_updater_questions() -> None:
         assert base.install(updater, [item], assume_yes=True) == 0
     ask.assert_not_called()
     assert updater.seen == {'a': True, 'b': True}
+

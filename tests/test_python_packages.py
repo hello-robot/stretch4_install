@@ -66,7 +66,8 @@ def test_normalize() -> None:
 
 
 def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None,
-              revisions: dict[str, tuple[str, str]] | None = None, install_clone: Path | None = None):
+              revisions: dict[str, tuple[str, str]] | None = None, install_clone: Path | None = None,
+              defaults: dict[str, str] | None = None):
     """
     Run a check with an editable urdf, an outdated body, and two Stretch 4 repos on GitHub.
 
@@ -76,6 +77,7 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
         repos: The repo statuses gitutil.statuses returns.
         revisions: Packages installed from git, as installed_git_revisions() returns them.
         install_clone: The stretch4_install clone, or None for one that doesn't exist.
+        defaults: Default branch of each repo path; others have none known.
 
     Returns:
         A tuple of the updater and its check result.
@@ -96,7 +98,9 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
             mock.patch.object(python_packages, 'installed_git_revisions', return_value=revisions or {}), \
             mock.patch.object(python_packages, 'github_repos', return_value=github), \
             mock.patch.object(python_packages, 'pypi_info', side_effect=info), \
-            mock.patch.object(gitutil, 'statuses', return_value=repos or []) as statuses:
+            mock.patch.object(gitutil, 'statuses', return_value=repos or []) as statuses, \
+            mock.patch.object(gitutil, 'default_branches',
+                              side_effect=lambda paths: [(defaults or {}).get(p, '') for p in paths]):
         result = updater.check()
     updater.checked_repo_paths = statuses.call_args.args[0]
     return updater, result
@@ -171,6 +175,93 @@ def test_check_repos(tmp_path: Path) -> None:
     assert 'uncommitted changes' in urdf.detail
     repos = [(i.key, i.status) for i in result.items if i.group == GROUP_REPOS]
     assert repos == [('repo:stretch4_docs', STATUS_OK)]
+
+
+@pytest.mark.parametrize('dirty', [False, True])
+def test_clone_off_the_default_branch(tmp_path: Path, dirty: bool) -> None:
+    """
+    A clone on another branch than its remote's default is switched to it without asking; with
+    uncommitted changes it is a problem, and left as it is.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        dirty: Whether the clone has uncommitted changes.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_docs')
+    (tmp_path / 'stretch4_docs' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_docs', 'path': path, 'branch': 'feature/x', 'sha': 'abc1234',
+            'dirty': dirty, 'status': gitutil.GIT_NO_UPSTREAM, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.key == 'repo:stretch4_docs')
+    assert 'on feature/x, not the default branch main' in item.detail
+    if dirty:
+        assert (item.status, item.action) == (STATUS_ERROR, '')
+        assert 'uncommitted changes' in item.detail and 'stash' in item.detail
+        assert result.exit_code() == EXIT_FAILED
+        return
+    assert (item.status, item.action, item.available) == (STATUS_UPDATE, 'Switch', 'main')
+    assert item in result.pending() and updater.questions([item]) == []
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert updater.apply([item], print)
+    assert [c.args[0] for c in run.call_args_list] == [
+        ['git', 'fetch', 'origin'], ['git', 'checkout', 'main'], ['git', 'pull', '--ff-only']]
+    assert all(c.kwargs['cwd'] == path for c in run.call_args_list)
+
+
+def test_switching_an_editable_clone_reinstalls_it(tmp_path: Path) -> None:
+    """
+    An editable install's clone switched to its default branch is reinstalled; a failed checkout stops there.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_urdf')
+    (tmp_path / 'stretch4_urdf' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_urdf', 'path': path, 'branch': 'dev', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.name == URDF)
+    assert (item.key, item.action) == ('repo:stretch4_urdf', 'Switch')
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert updater.apply([item], print)
+    assert [c.args[0] for c in run.call_args_list][-1] == [sys.executable, '-m', 'pip', 'install', '-e', path]
+
+    with mock.patch.object(python_packages, 'run_command', side_effect=lambda cmd, *a, **k: cmd[1] != 'checkout') \
+            as run, mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert not updater.apply([item], print)
+    assert [c.args[0][1] for c in run.call_args_list] == ['fetch', 'checkout']
+
+
+def test_changes_made_after_the_check_stop_the_switch(tmp_path: Path) -> None:
+    """
+    A clone that gained uncommitted changes since the check fails to update, and isn't touched.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_docs')
+    (tmp_path / 'stretch4_docs' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_docs', 'path': path, 'branch': 'feature/x', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.key == 'repo:stretch4_docs')
+    lines = []
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, ' M README.md')):
+        assert not updater.apply([item], lines.append)
+    run.assert_not_called()
+    assert any('uncommitted changes' in line for line in lines)
 
 
 def test_editable_install_rows(tmp_path: Path) -> None:

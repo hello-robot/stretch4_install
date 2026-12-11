@@ -3,7 +3,9 @@ stretch_update_python_packages: Stretch 4 pip packages, the git repos in ~/repos
 ~/stretch4_install clone, and the clones that editable installs run from.
 
 A clone behind its remote is pulled; when an editable install runs from it, the package
-is then reinstalled from it, so compiled code and metadata follow the pull. Cloning a
+is then reinstalled from it, so compiled code and metadata follow the pull. A clone that
+isn't on its remote's default branch is switched to it, unless it has uncommitted
+changes: then it is reported as a problem and left as it is. Cloning a
 repo asks whether to pip install it from the clone as well.
 
 With --tag, the core packages are built from that release tag of their GitHub repos
@@ -290,6 +292,8 @@ class PythonPackagesUpdater(Updater):
         self._repo_paths: dict[str, str] = {}
         # Repo path -> source folder of the editable install that runs from it
         self._editable_sources: dict[str, str] = {}
+        # Repo path -> (current branch, default branch) of clones to switch
+        self._switches: dict[str, tuple[str, str]] = {}
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
         self._from_release: set[str] = set()
 
@@ -317,6 +321,7 @@ class PythonPackagesUpdater(Updater):
         with ThreadPoolExecutor(max_workers=16) as pool:
             gh_future = pool.submit(github_repos)
             repo_future = pool.submit(gitutil.statuses, repo_paths)
+            default_future = pool.submit(gitutil.default_branches, repo_paths)
             try:
                 gh = gh_future.result()
             except Exception as e:
@@ -327,18 +332,20 @@ class PythonPackagesUpdater(Updater):
             names = sorted(candidates)
             infos = dict(zip(names, pool.map(pypi_info, names)))
             repos = repo_future.result()
+            defaults = dict(zip(repo_paths, default_future.result()))
 
         pypi_reachable = any(infos.values())
         if not pypi_reachable:
             result.warnings.append("Couldn't reach PyPI, so package updates were not checked.")
             result.complete = False
 
-        self._repo_paths, self._editable_sources = {}, {}
+        self._repo_paths, self._editable_sources, self._switches = {}, {}, {}
         repo_by_real = {}
         for r in repos:
+            r = dict(r, default_branch=defaults.get(r['path'], ''))
             if r['path'] in extra:
                 # Named by its path, since ~/repos may hold another repo of the same name
-                r = dict(r, name=tilde(r['path']))
+                r['name'] = tilde(r['path'])
             self._repo_paths[r['name']] = r['path']
             repo_by_real[os.path.realpath(r['path'])] = r
         editable_top = {display: real for real, (display, _) in editable_repos.items()}
@@ -420,19 +427,33 @@ class PythonPackagesUpdater(Updater):
                                            detail=r['description'], group=GROUP_AVAILABLE_GIT, action='Clone'))
         return result
 
-    @staticmethod
-    def _set_git_status(item: UpdateItem, repo: dict) -> None:
+    def _set_git_status(self, item: UpdateItem, repo: dict) -> None:
         """
-        Make an item report a clone's git state: an update to pull when the remote is ahead.
+        Make an item report a clone's git state: a switch when it isn't on its remote's
+        default branch (a problem when it has uncommitted changes), else an update to pull
+        when the remote is ahead.
 
         Args:
             item: The item, whose detail is kept ahead of the git state.
-            repo: The clone's gitutil.repo_status().
+            repo: The clone's gitutil.repo_status(), with its 'default_branch'.
 
         Returns:
             None.
         """
         state = repo['detail'] or repo['status']
+        default = repo.get('default_branch') or ''
+        current = repo['sha'] if repo['status'] == gitutil.GIT_DETACHED else repo['branch']
+        if default and current and current != default:
+            where = f'on {current}, not the default branch {default}'
+            if repo['dirty']:
+                item.status = STATUS_ERROR
+                item.detail = '; '.join(p for p in (item.detail, where, 'it has uncommitted changes, so it '
+                                                    "can't be switched: commit or stash them") if p)
+            else:
+                item.status, item.action, item.available = STATUS_UPDATE, 'Switch', default
+                item.detail = '; '.join(p for p in (item.detail, f'{where}: switch to it and update') if p)
+                self._switches[repo['path']] = (current, default)
+            return
         if repo['status'] in gitutil.GIT_NEEDS_PULL:
             item.status, item.action = STATUS_UPDATE, 'Git Pull'
         elif repo['status'] == gitutil.GIT_OK:
@@ -613,7 +634,20 @@ class PythonPackagesUpdater(Updater):
         for item in items:
             if item.key.startswith('repo:'):
                 path = self._repo_paths[item.key[len('repo:'):]]
-                pulled = run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                pulled = True
+                if path in self._switches:
+                    current, default = self._switches[path]
+                    _, changes = gitutil.git(path, 'status', '--porcelain', '--untracked-files=no')
+                    if changes:
+                        # Changed since the check: switching would carry the changes over
+                        log(f'{tilde(path)} has uncommitted changes, so it was left on {current}: '
+                            f'commit or stash them, then update again to switch it to {default}.')
+                        ok = False
+                        continue
+                    # git checkout makes a local branch that tracks origin's when there is none
+                    pulled = run_command(['git', 'fetch', 'origin'], log, cwd=path, env=gitutil.GIT_ENV) and \
+                        run_command(['git', 'checkout', default], log, cwd=path, env=gitutil.GIT_ENV)
+                pulled = pulled and run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
                 ok &= pulled
                 source = self._editable_sources.get(path)
                 if pulled and source:
