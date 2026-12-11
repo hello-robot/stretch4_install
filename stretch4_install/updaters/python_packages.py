@@ -1,6 +1,10 @@
 """
-stretch_update_python_packages: Stretch 4 pip packages, the git repos in ~/repos, and the
-~/stretch4_install clone.
+stretch_update_python_packages: Stretch 4 pip packages, the git repos in ~/repos, the
+~/stretch4_install clone, and the clones that editable installs run from.
+
+A clone behind its remote is pulled; when an editable install runs from it, the package
+is then reinstalled from it, so compiled code and metadata follow the pull. Cloning a
+repo asks whether to pip install it from the clone as well.
 
 With --tag, the core packages are built from that release tag of their GitHub repos
 instead. A later run without --tag reinstalls them from PyPI.
@@ -208,6 +212,33 @@ def installed_packages() -> dict[str, tuple[str, str, str | None]]:
     return out
 
 
+def has_python_package(path: str) -> bool:
+    """
+    Whether a folder can be pip installed.
+
+    Args:
+        path: The folder.
+
+    Returns:
+        True if it has a pyproject.toml or setup.py.
+    """
+    return any(os.path.isfile(os.path.join(path, f)) for f in ('pyproject.toml', 'setup.py'))
+
+
+def tilde(path: str) -> str:
+    """
+    Shorten a path in the home directory for display.
+
+    Args:
+        path: The path.
+
+    Returns:
+        The path with the home directory replaced by ~.
+    """
+    home = os.path.expanduser('~')
+    return '~' + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
 def github_repos() -> list[dict]:
     """
     List Hello Robot's public, non-archived Stretch 4 repos.
@@ -230,14 +261,15 @@ def github_repos() -> list[dict]:
 class PythonPackagesUpdater(Updater):
     """
     Updates the hello-robot-stretch4-* pip packages (hello-robot-stretch4-install included),
-    and pulls the git repos in ~/repos and the ~/stretch4_install clone.
+    and pulls the git repos in ~/repos, the ~/stretch4_install clone, and the clones that
+    editable installs run from.
     """
 
     name = 'python_packages'
     command = 'stretch_update_python_packages'
     title = 'Python Packages'
     description = ('Install and update the Stretch 4 Python packages (hello-robot-stretch4-*) from PyPI, '
-                   'and pull the git repos in ~/repos and ~/stretch4_install.')
+                   'and pull the git repos in ~/repos, ~/stretch4_install and those of editable installs.')
 
     def __init__(self, repos_dir: str | None = None, install_clone: str | None = None) -> None:
         """
@@ -256,6 +288,8 @@ class PythonPackagesUpdater(Updater):
         self.install_clone = install_clone or home_path('stretch4_install')
         self._clone_urls: dict[str, str] = {}
         self._repo_paths: dict[str, str] = {}
+        # Repo path -> source folder of the editable install that runs from it
+        self._editable_sources: dict[str, str] = {}
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
         self._from_release: set[str] = set()
 
@@ -276,9 +310,9 @@ class PythonPackagesUpdater(Updater):
         revisions = installed_git_revisions()
         self._from_release = set()
         repo_paths = gitutil.repos_in(self.repos_dir)
-        clone = self._install_clone(repo_paths)
-        if clone:
-            repo_paths = repo_paths + [clone]
+        editable_repos = self._editable_repos(installed)
+        extra = self._extra_repos(repo_paths, editable_repos)
+        repo_paths = repo_paths + extra
 
         with ThreadPoolExecutor(max_workers=16) as pool:
             gh_future = pool.submit(github_repos)
@@ -299,7 +333,6 @@ class PythonPackagesUpdater(Updater):
             result.warnings.append("Couldn't reach PyPI, so package updates were not checked.")
             result.complete = False
 
-        editable_dirs = {}
         core = {normalize(n) for n in CORE_PACKAGES}
         for key, (display, version, local) in sorted(installed.items()):
             info = infos.get(key)
@@ -309,7 +342,6 @@ class PythonPackagesUpdater(Updater):
                 where = local.replace(os.path.expanduser('~'), '~', 1)
                 item.status = STATUS_INFO
                 item.detail = f'editable install from {where}'
-                editable_dirs[os.path.realpath(local)] = display
             elif is_release_tag(revisions.get(key, ('', ''))[0]):
                 # Installed by stretch_update --tag; going back to the latest means PyPI's version
                 item.status = STATUS_UPDATE
@@ -333,13 +365,15 @@ class PythonPackagesUpdater(Updater):
                                            available=info['version'] if info else '', group=GROUP_PACKAGES,
                                            action='Install', detail='required, not installed'))
 
-        self._repo_paths = {}
+        self._repo_paths, self._editable_sources = {}, {}
         for r in repos:
-            if clone and r['path'] == clone:
+            if r['path'] in extra:
                 # Named by its path, since ~/repos may hold another repo of the same name
-                r = dict(r, name=clone.replace(os.path.expanduser('~'), '~', 1))
+                r = dict(r, name=tilde(r['path']))
             self._repo_paths[r['name']] = r['path']
-            pkg = editable_dirs.get(os.path.realpath(r['path']))
+            pkg, source = editable_repos.get(os.path.realpath(r['path']), (None, None))
+            if source:
+                self._editable_sources[r['path']] = source
             where = r['branch'] or r['sha']
             item = UpdateItem(key=f'repo:{r["name"]}', name=r['name'], status=STATUS_INFO, installed=where,
                               group=GROUP_REPOS, detail=r['detail'] or r['status'])
@@ -368,9 +402,8 @@ class PythonPackagesUpdater(Updater):
 
         local_names = {os.path.basename(p).lower() for p in os.listdir(self.repos_dir)} \
             if os.path.isdir(self.repos_dir) else set()
-        if clone:
-            # Don't offer a second clone of stretch4_install in ~/repos
-            local_names.add(os.path.basename(clone.rstrip('/')).lower())
+        # Don't offer a second clone of a repo that is checked out elsewhere, e.g. ~/stretch4_install
+        local_names |= {os.path.basename(p.rstrip('/')).lower() for p in extra}
         self._clone_urls = {}
         for r in gh:
             if r['name'].lower() in local_names:
@@ -380,22 +413,61 @@ class PythonPackagesUpdater(Updater):
                                            detail=r['description'], group=GROUP_AVAILABLE_GIT, action='Clone'))
         return result
 
-    def _install_clone(self, repo_paths: list[str]) -> str | None:
+    @staticmethod
+    def _editable_repos(installed: dict[str, tuple[str, str, str | None]]) -> dict[str, tuple[str, str]]:
         """
-        The stretch4_install clone to check alongside ~/repos.
+        Find the clones that editable installs run from.
 
         Args:
-            repo_paths: The repos already found in ~/repos.
+            installed: The installed packages, as installed_packages() returns them.
 
         Returns:
-            The clone's path, or None if it isn't a git checkout or is one of repo_paths.
+            A mapping from the real path of each clone's top folder (or of the source
+            folder, when it isn't in a git checkout) to (package name, source folder).
         """
-        clone = self.install_clone
-        if not os.path.exists(os.path.join(clone, '.git')):
-            return None
-        if os.path.realpath(clone) in {os.path.realpath(p) for p in repo_paths}:
-            return None
-        return clone
+        out = {}
+        for display, _, local in installed.values():
+            if not local:
+                continue
+            ok, top = gitutil.git(local, 'rev-parse', '--show-toplevel')
+            out[os.path.realpath(top if ok and top else local)] = (display, local)
+        return out
+
+    def _extra_repos(self, repo_paths: list[str], editable_repos: dict[str, tuple[str, str]]) -> list[str]:
+        """
+        The clones to check besides those in ~/repos: ~/stretch4_install, and the clones
+        editable installs run from.
+
+        Args:
+            repo_paths: The repos found in ~/repos.
+            editable_repos: The clones of editable installs, as _editable_repos() returns them.
+
+        Returns:
+            The paths of the git checkouts among them that aren't in repo_paths.
+        """
+        seen = {os.path.realpath(p) for p in repo_paths}
+        out = []
+        for path in [self.install_clone, *editable_repos]:
+            real = os.path.realpath(path)
+            if real in seen or not os.path.exists(os.path.join(path, '.git')):
+                continue
+            seen.add(real)
+            out.append(path)
+        return out
+
+    def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+        """
+        Ask, for each repo to clone, whether to pip install it from the clone too.
+
+        Args:
+            items: The items about to be installed.
+
+        Returns:
+            (key, question) pairs; see Updater.questions().
+        """
+        return [(f'pip:{i.key}', f'Also pip install {i.name} from its clone (pip install -e), '
+                                 'in place of any version from PyPI?')
+                for i in items if i.key.startswith('clone:')]
 
     def _check_tag(self) -> CheckResult:
         """
@@ -510,11 +582,22 @@ class PythonPackagesUpdater(Updater):
         for item in items:
             if item.key.startswith('repo:'):
                 path = self._repo_paths[item.name]
-                ok &= run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                pulled = run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                ok &= pulled
+                source = self._editable_sources.get(path)
+                if pulled and source:
+                    # Rebuild, so compiled code and the installed version match the pull
+                    ok &= run_command([sys.executable, '-m', 'pip', 'install', '-e', source], log, env=pip_env())
             elif item.key.startswith('clone:'):
                 os.makedirs(self.repos_dir, exist_ok=True)
-                ok &= run_command(['git', 'clone', self._clone_urls[item.key],
-                                   os.path.join(self.repos_dir, item.name)], log, env=gitutil.GIT_ENV)
+                dest = os.path.join(self.repos_dir, item.name)
+                cloned = run_command(['git', 'clone', self._clone_urls[item.key], dest], log, env=gitutil.GIT_ENV)
+                ok &= cloned
+                if cloned and self.answers.get(f'pip:{item.key}'):
+                    if has_python_package(dest):
+                        ok &= run_command([sys.executable, '-m', 'pip', 'install', '-e', dest], log, env=pip_env())
+                    else:
+                        log(f'{item.name} has no pyproject.toml or setup.py, so it was not pip installed.')
         return ok
 
 

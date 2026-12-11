@@ -211,6 +211,7 @@ def test_install_clone_in_repos_is_checked_once(tmp_path: Path) -> None:
 def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
     """
     Packages install in a single pip run (so their pins resolve together), then repos are pulled and cloned.
+    The editable install of a pulled repo is reinstalled from it; a clone isn't pip installed unless asked.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -231,8 +232,84 @@ def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
     assert sorted(calls[0][5:]) == sorted([BODY, EXTRA])
     assert calls[1] == ['git', 'pull', '--ff-only']
     assert run.call_args_list[1].kwargs['cwd'] == str(tmp_path / 'stretch4_urdf')
-    assert calls[2] == ['git', 'clone', 'https://example.com/extra.git', str(tmp_path / 'stretch4_extra')]
+    assert calls[2] == [sys.executable, '-m', 'pip', 'install', '-e', str(tmp_path / 'stretch4_urdf')]
+    assert calls[3] == ['git', 'clone', 'https://example.com/extra.git', str(tmp_path / 'stretch4_extra')]
+    assert len(calls) == 4
     assert run.call_args_list[0].kwargs['env']['PIP_BREAK_SYSTEM_PACKAGES'] == '1'
+
+
+def test_editable_clone_outside_repos_is_pulled(tmp_path: Path) -> None:
+    """
+    The clone an editable install runs from is checked even outside ~/repos, and found from a
+    source folder below its top folder.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repos_dir, clone = tmp_path / 'repos', tmp_path / 'src' / 'stretch4_urdf'
+    repos_dir.mkdir()
+    (clone / '.git').mkdir(parents=True)
+    (clone / 'python').mkdir()
+    repo = {'name': 'stretch4_urdf', 'path': str(clone), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_BEHIND, 'detail': '1 commit(s) behind origin/main', 'behind': 1}
+    installed = {URDF: (URDF, '2026.1.1', str(clone / 'python'))}
+    updater = PythonPackagesUpdater(repos_dir=str(repos_dir), install_clone=str(tmp_path / 'none'))
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value=None), \
+            mock.patch.object(gitutil, 'git', return_value=(True, str(clone))), \
+            mock.patch.object(gitutil, 'statuses', return_value=[repo]) as statuses:
+        result = updater.check()
+    assert statuses.call_args.args[0] == [str(clone)]
+    item = next(i for i in result.items if i.group == GROUP_REPOS)
+    assert (item.status, item.action) == (STATUS_UPDATE, 'Git Pull')
+    assert f'installed as {URDF}' in item.detail
+
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([item], print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls == [['git', 'pull', '--ff-only'],
+                     [sys.executable, '-m', 'pip', 'install', '-e', str(clone / 'python')]]
+
+
+@pytest.mark.parametrize('answer, has_package, pip_installed', [
+    (True, True, True),
+    (False, True, False),
+    (True, False, False),
+])
+def test_clone_asks_to_pip_install(tmp_path: Path, answer: bool, has_package: bool, pip_installed: bool) -> None:
+    """
+    Cloning asks whether to pip install the clone, and does so only when told to and it has a package.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        answer: The answer to the question.
+        has_package: Whether the clone has a pyproject.toml.
+        pip_installed: Whether pip should run.
+
+    Returns:
+        None.
+    """
+    updater, result = run_check(tmp_path, {})
+    item = next(i for i in result.items if i.key == 'clone:stretch4_extra')
+    assert updater.questions([item]) == [('pip:clone:stretch4_extra', mock.ANY)]
+    updater.answers = {'pip:clone:stretch4_extra': answer}
+    dest = tmp_path / 'stretch4_extra'
+
+    def fake_run(cmd: list[str], log, **kw) -> bool:
+        if cmd[:2] == ['git', 'clone']:
+            dest.mkdir()
+            if has_package:
+                (dest / 'pyproject.toml').write_text('')
+        return True
+    with mock.patch.object(python_packages, 'run_command', side_effect=fake_run) as run:
+        assert updater.apply([item], print)
+    pip = [sys.executable, '-m', 'pip', 'install', '-e', str(dest)]
+    assert (pip in [c.args[0] for c in run.call_args_list]) == pip_installed
 
 
 def test_apply_reports_failure(tmp_path: Path) -> None:
@@ -326,7 +403,7 @@ def test_tag_check_classifies_core_packages(tmp_path: Path) -> None:
     assert items[INSTALL].status == STATUS_OK
     assert items[TRAY].status == STATUS_ERROR and 'no tag' in items[TRAY].detail
     assert items[KINEMATICS].status == STATUS_ERROR
-    assert items['hello-robot-stretch4-flying-gripper'].status == STATUS_MISSING
+    assert items['hello-robot-stretch4-pyhesai-wrapper'].status == STATUS_MISSING
     assert not result.complete
 
 

@@ -6,7 +6,7 @@ from unittest import mock
 import pytest
 
 from stretch4_install.paths import factory_os_dir
-from stretch4_install.updaters import services
+from stretch4_install.updaters import base, services
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     EXIT_UP_TO_DATE,
@@ -15,8 +15,10 @@ from stretch4_install.updaters.base import (
     STATUS_MISSING,
     STATUS_OK,
     STATUS_OPTIONAL,
+    STATUS_UPDATE,
     CheckResult,
     UpdateItem,
+    Updater,
     select_items,
 )
 from stretch4_install.updaters.ros_workspace import read_repos_file
@@ -132,3 +134,34 @@ def test_exit_codes_and_selection() -> None:
     result = CheckResult([ok, missing, optional, error])
     assert select_items(result, None) == [missing]
     assert select_items(result, ['c', 'a']) == [optional]   # Only items with an action
+
+
+def test_install_asks_the_updater_questions() -> None:
+    """
+    After the install is confirmed, each question is asked and its answer reaches apply();
+    --yes answers yes to all of them.
+
+    Returns:
+        None.
+    """
+    class Asking(Updater):
+        title = 'Asking'
+
+        def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+            return [('a', 'A?'), ('b', 'B?')]
+
+        def apply(self, items: list[UpdateItem], log) -> bool:
+            self.seen = dict(self.answers)
+            return True
+
+    item = UpdateItem(key='x', name='x', status=STATUS_UPDATE, action='Install')
+    updater = Asking()
+    with mock.patch.object(base, 'confirm', side_effect=[True, True, False]) as ask:
+        assert base.install(updater, [item], assume_yes=False) == 0
+    assert [c.args[0] for c in ask.call_args_list][1:] == ['A?', 'B?']
+    assert updater.seen == {'a': True, 'b': False}
+
+    with mock.patch.object(base, 'confirm') as ask:
+        assert base.install(updater, [item], assume_yes=True) == 0
+    ask.assert_not_called()
+    assert updater.seen == {'a': True, 'b': True}

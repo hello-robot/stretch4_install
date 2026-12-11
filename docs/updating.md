@@ -4,7 +4,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 
 | Command | Updates |
 |---|---|
-| `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`, `hello-robot-stretch4-install` itself included) from PyPI, the git repos in `~/repos`, and the `~/stretch4_install` clone |
+| `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`, `hello-robot-stretch4-install` itself included) from PyPI, and pulls the git repos in `~/repos`, the `~/stretch4_install` clone and the clones that editable installs run from |
 | `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it |
 | `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
@@ -42,6 +42,8 @@ stretch_update_services --auto_install --yes
 ```
 
 `stretch_update --auto_install` runs the tools in this order: Python packages first, since a newer `stretch4_body` may recommend newer firmware; the ROS workspace before the services, since the zenoh router runs from it; and firmware last.
+
+Git repos are pulled when they're behind their remote. When a package is pip installed in editable mode (`pip install -e`) from a pulled repo, it is reinstalled from it afterwards, so compiled code (e.g. `stretch4_body`) and its version follow the pull. Cloning a repo from the list of those available on GitHub also asks whether to pip install it from the clone; `--yes` answers yes.
 
 Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
 

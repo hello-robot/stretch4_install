@@ -598,6 +598,8 @@ class UpdaterApp:
             if done:
                 done()
             return
+        updater.answers = {key: messagebox.askyesno(updater.title, question, parent=self.root)
+                           for key, question in updater.questions(items)}
         self.pending = [p for p in self.pending if p[2] not in {r[2] for r in rows}]
         for _, _, btn, error in rows:
             btn.set(text='Working…', bg=C['border'], fg=C['muted'], enabled=False)
