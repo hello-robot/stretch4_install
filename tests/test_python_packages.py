@@ -65,7 +65,7 @@ def test_normalize() -> None:
 
 
 def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None,
-              revisions: dict[str, tuple[str, str]] | None = None):
+              revisions: dict[str, tuple[str, str]] | None = None, install_clone: Path | None = None):
     """
     Run a check with an editable urdf, an outdated body, and two Stretch 4 repos on GitHub.
 
@@ -74,6 +74,7 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
         pypi: Latest PyPI version per package; missing or None means PyPI has none.
         repos: The repo statuses gitutil.statuses returns.
         revisions: Packages installed from git, as installed_git_revisions() returns them.
+        install_clone: The stretch4_install clone, or None for one that doesn't exist.
 
     Returns:
         A tuple of the updater and its check result.
@@ -81,19 +82,23 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
     installed = {BODY: (BODY, '2026.1.1', None),
                  URDF: (URDF, '2026.1.1', str(tmp_path / 'stretch4_urdf'))}
     github = [{'name': 'stretch4_body', 'description': 'Body', 'url': 'https://example.com/body.git'},
-              {'name': 'stretch4_extra', 'description': 'Extra', 'url': 'https://example.com/extra.git'}]
+              {'name': 'stretch4_extra', 'description': 'Extra', 'url': 'https://example.com/extra.git'},
+              {'name': 'stretch4_install', 'description': 'Install', 'url': 'https://example.com/install.git'}]
 
     def info(name: str) -> dict | None:
         version = pypi.get(name)
         return {'version': version, 'summary': f'{name} summary'} if version else None
 
-    updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
+    clone = install_clone or tmp_path / 'no_stretch4_install'
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path), install_clone=str(clone))
     with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
             mock.patch.object(python_packages, 'installed_git_revisions', return_value=revisions or {}), \
             mock.patch.object(python_packages, 'github_repos', return_value=github), \
             mock.patch.object(python_packages, 'pypi_info', side_effect=info), \
-            mock.patch.object(gitutil, 'statuses', return_value=repos or []):
-        return updater, updater.check()
+            mock.patch.object(gitutil, 'statuses', return_value=repos or []) as statuses:
+        result = updater.check()
+    updater.checked_repo_paths = statuses.call_args.args[0]
+    return updater, result
 
 
 def test_check_classifies_packages(tmp_path: Path) -> None:
@@ -118,7 +123,8 @@ def test_check_classifies_packages(tmp_path: Path) -> None:
     missing = {k for (g, k), i in items.items() if g == GROUP_PACKAGES and i.status == STATUS_MISSING}
     assert missing == {n for n in python_packages.CORE_PACKAGES if n not in (BODY, URDF)}
     assert items[GROUP_AVAILABLE_PIP, EXTRA].status == STATUS_OPTIONAL
-    assert {k for g, k in items if g == GROUP_AVAILABLE_GIT} == {'clone:stretch4_body', 'clone:stretch4_extra'}
+    assert {k for g, k in items if g == GROUP_AVAILABLE_GIT} == \
+        {'clone:stretch4_body', 'clone:stretch4_extra', 'clone:stretch4_install'}
     assert result.exit_code() == EXIT_UPDATES
     assert {i.key for i in result.pending()} == {BODY} | missing
 
@@ -156,6 +162,50 @@ def test_check_repos(tmp_path: Path) -> None:
     item = next(i for i in result.items if i.group == GROUP_REPOS)
     assert (item.key, item.status, item.action) == ('repo:stretch4_urdf', STATUS_UPDATE, 'Git Pull')
     assert f'installed as {URDF}' in item.detail and 'uncommitted changes' in item.detail
+
+
+def test_check_pulls_the_install_clone(tmp_path: Path) -> None:
+    """
+    The ~/stretch4_install clone is checked and pulled like a repo in ~/repos, named by its path,
+    and isn't offered as a clone into ~/repos.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repos_dir, clone = tmp_path / 'repos', tmp_path / 'stretch4_install'
+    repos_dir.mkdir()
+    (clone / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_install', 'path': str(clone), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_BEHIND, 'detail': '1 commit(s) behind origin/main', 'behind': 1}
+    updater, result = run_check(repos_dir, {INSTALL: '2026.12.8'}, repos=[repo], install_clone=clone)
+    assert updater.checked_repo_paths == [str(clone)]
+    item = next(i for i in result.items if i.group == GROUP_REPOS)
+    assert (item.status, item.action) == (STATUS_UPDATE, 'Git Pull')
+    assert not any(i.key == 'clone:stretch4_install' for i in result.items)
+
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([item], print)
+    assert run.call_args.args[0] == ['git', 'pull', '--ff-only']
+    assert run.call_args.kwargs['cwd'] == str(clone)
+
+
+def test_install_clone_in_repos_is_checked_once(tmp_path: Path) -> None:
+    """
+    A stretch4_install clone that is in ~/repos isn't checked a second time.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    clone = tmp_path / 'stretch4_install'
+    (clone / '.git').mkdir(parents=True)
+    updater, _ = run_check(tmp_path, {}, install_clone=clone)
+    assert updater.checked_repo_paths == [str(clone)]
 
 
 def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
