@@ -34,7 +34,7 @@ Open the GUI to see every update and install them one at a time or all at once:
 stretch_update
 ```
 
-Or from the terminal, run a tool with no options (or `--auto_install`). It lists what it will install and asks you to confirm. Add `--yes` to install without asking:
+Or from the terminal, run a tool with no options (or `--auto_install`). It lists what it will install as a checklist with every item checked: move with ↑/↓, press space to uncheck what you don't want (or check it again), `a` to check or uncheck everything, enter to install the checked items, or `q` to cancel. Without a terminal, e.g. when its output is piped, it lists everything and asks you to confirm instead. Add `--yes` to install everything without asking:
 
 ```bash
 stretch_update --auto_install          # every tool, in order
