@@ -86,7 +86,10 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
                  URDF: (URDF, '2026.1.1', str(tmp_path / 'stretch4_urdf'))}
     github = [{'name': 'stretch4_body', 'description': 'Body', 'url': 'https://example.com/body.git'},
               {'name': 'stretch4_extra', 'description': 'Extra', 'url': 'https://example.com/extra.git'},
-              {'name': 'stretch4_install', 'description': 'Install', 'url': 'https://example.com/install.git'}]
+              {'name': 'stretch4_install', 'description': 'Install', 'url': 'https://example.com/install.git'},
+              {'name': 'stretch4_ros2', 'description': 'ROS 2', 'url': 'https://example.com/ros2.git'},
+              {'name': 'stretch4_teleop', 'description': 'Teleop', 'url': 'https://example.com/teleop.git',
+               'topics': ['ros2']}]
 
     def info(name: str) -> dict | None:
         version = pypi.get(name)
@@ -109,7 +112,8 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
 def test_check_classifies_packages(tmp_path: Path) -> None:
     """
     Outdated installs are updates, editable installs are left to git, missing core packages
-    are required, and other Stretch 4 packages and repos are optional.
+    are required, and other Stretch 4 packages and repos are optional. ROS 2 repos are left
+    to stretch_update_ros_workspace.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -433,6 +437,45 @@ def test_clone_asks_to_pip_install(tmp_path: Path, answer: bool, has_package: bo
         assert updater.apply([item], print)
     pip = [sys.executable, '-m', 'pip', 'install', '-e', str(dest)]
     assert (pip in [c.args[0] for c in run.call_args_list]) == pip_installed
+
+
+def test_mark_ros_repos_caches_until_pushed(tmp_path: Path) -> None:
+    """
+    Which repos have a package.xml is asked of GitHub once per push, and unknown when it can't be asked.
+
+    Args:
+        tmp_path: Pytest's temporary directory, used as $XDG_CACHE_HOME.
+
+    Returns:
+        None.
+    """
+    def tree(url: str) -> dict:
+        if '/stretch4_down/' in url:
+            raise OSError('rate limited')
+        paths = ['src/pkg/package.xml'] if '/stretch4_rtabmap/' in url else ['pyproject.toml']
+        return {'tree': [{'path': p} for p in paths]}
+
+    def repos(pushed: str) -> list[dict]:
+        return [{'name': n, 'branch': 'main', 'pushed_at': pushed}
+                for n in ('stretch4_rtabmap', 'stretch4_body', 'stretch4_down')]
+
+    with mock.patch.dict('os.environ', {'XDG_CACHE_HOME': str(tmp_path)}), \
+            mock.patch.object(python_packages, '_get_json', side_effect=tree) as get:
+        first = repos('t1')
+        python_packages.mark_ros_repos(first)
+        assert [r['ros_packages'] for r in first] == [True, False, None]
+        assert get.call_count == 3
+
+        get.reset_mock()
+        again = repos('t1')
+        python_packages.mark_ros_repos(again)
+        assert [r['ros_packages'] for r in again] == [True, False, None]
+        assert get.call_count == 1                    # Only the repo still unknown
+
+        get.reset_mock()
+        pushed = repos('t2')
+        python_packages.mark_ros_repos(pushed)
+        assert get.call_count == 3
 
 
 def test_apply_reports_failure(tmp_path: Path) -> None:
