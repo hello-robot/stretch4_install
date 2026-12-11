@@ -333,15 +333,38 @@ class PythonPackagesUpdater(Updater):
             result.warnings.append("Couldn't reach PyPI, so package updates were not checked.")
             result.complete = False
 
+        self._repo_paths, self._editable_sources = {}, {}
+        repo_by_real = {}
+        for r in repos:
+            if r['path'] in extra:
+                # Named by its path, since ~/repos may hold another repo of the same name
+                r = dict(r, name=tilde(r['path']))
+            self._repo_paths[r['name']] = r['path']
+            repo_by_real[os.path.realpath(r['path'])] = r
+        editable_top = {display: real for real, (display, _) in editable_repos.items()}
+        # Repos listed as the editable install they hold, so not again under GROUP_REPOS
+        claimed: set[str] = set()
+
         core = {normalize(n) for n in CORE_PACKAGES}
         for key, (display, version, local) in sorted(installed.items()):
             info = infos.get(key)
             item = UpdateItem(key=display, name=display, status=STATUS_OK, installed=version, group=GROUP_PACKAGES)
             if local:
-                # Editable installs are updated with git pull, never from PyPI
-                where = local.replace(os.path.expanduser('~'), '~', 1)
-                item.status = STATUS_INFO
-                item.detail = f'editable install from {where}'
+                # Editable installs are updated with git pull, never from PyPI: the row
+                # shows its clone's state and pulls it
+                item.detail = f'editable install from {tilde(local)}'
+                top = editable_top.get(display)
+                r = repo_by_real.get(top) if top else None
+                if r is not None and top not in claimed:
+                    claimed.add(top)
+                    self._editable_sources[r['path']] = local
+                    item.key = f'repo:{r["name"]}'
+                    item.installed = f'{version} ({r["branch"] or r["sha"]})' if version else r['branch'] or r['sha']
+                    self._set_git_status(item, r)
+                else:
+                    item.status = STATUS_INFO
+                    if r is None:
+                        item.detail += ', not a git checkout, so not updated'
             elif is_release_tag(revisions.get(key, ('', ''))[0]):
                 # Installed by stretch_update --tag; going back to the latest means PyPI's version
                 item.status = STATUS_UPDATE
@@ -365,28 +388,12 @@ class PythonPackagesUpdater(Updater):
                                            available=info['version'] if info else '', group=GROUP_PACKAGES,
                                            action='Install', detail='required, not installed'))
 
-        self._repo_paths, self._editable_sources = {}, {}
-        for r in repos:
-            if r['path'] in extra:
-                # Named by its path, since ~/repos may hold another repo of the same name
-                r = dict(r, name=tilde(r['path']))
-            self._repo_paths[r['name']] = r['path']
-            pkg, source = editable_repos.get(os.path.realpath(r['path']), (None, None))
-            if source:
-                self._editable_sources[r['path']] = source
-            where = r['branch'] or r['sha']
-            item = UpdateItem(key=f'repo:{r["name"]}', name=r['name'], status=STATUS_INFO, installed=where,
-                              group=GROUP_REPOS, detail=r['detail'] or r['status'])
-            if r['status'] in gitutil.GIT_NEEDS_PULL:
-                item.status = STATUS_UPDATE
-                item.action = 'Git Pull'
-            elif r['status'] == gitutil.GIT_OK:
-                item.status = STATUS_OK
-                item.detail = ''
-            if pkg:
-                item.detail = (item.detail + '; ' if item.detail else '') + f'installed as {pkg}'
-            if r['dirty']:
-                item.detail = (item.detail + '; ' if item.detail else '') + 'uncommitted changes'
+        for real, r in repo_by_real.items():
+            if real in claimed:
+                continue
+            item = UpdateItem(key=f'repo:{r["name"]}', name=r['name'], status=STATUS_INFO,
+                              installed=r['branch'] or r['sha'], group=GROUP_REPOS)
+            self._set_git_status(item, r)
             result.items.append(item)
         unreachable = [r['name'] for r in repos if r['status'] == gitutil.GIT_UNREACHABLE]
         if unreachable:
@@ -412,6 +419,28 @@ class PythonPackagesUpdater(Updater):
             result.items.append(UpdateItem(key=f'clone:{r["name"]}', name=r['name'], status=STATUS_OPTIONAL,
                                            detail=r['description'], group=GROUP_AVAILABLE_GIT, action='Clone'))
         return result
+
+    @staticmethod
+    def _set_git_status(item: UpdateItem, repo: dict) -> None:
+        """
+        Make an item report a clone's git state: an update to pull when the remote is ahead.
+
+        Args:
+            item: The item, whose detail is kept ahead of the git state.
+            repo: The clone's gitutil.repo_status().
+
+        Returns:
+            None.
+        """
+        state = repo['detail'] or repo['status']
+        if repo['status'] in gitutil.GIT_NEEDS_PULL:
+            item.status, item.action = STATUS_UPDATE, 'Git Pull'
+        elif repo['status'] == gitutil.GIT_OK:
+            item.status, state = STATUS_OK, ''
+        else:
+            item.status = STATUS_INFO
+        parts = [item.detail, state, 'uncommitted changes' if repo['dirty'] else '']
+        item.detail = '; '.join(p for p in parts if p)
 
     @staticmethod
     def _editable_repos(installed: dict[str, tuple[str, str, str | None]]) -> dict[str, tuple[str, str]]:
@@ -570,7 +599,9 @@ class PythonPackagesUpdater(Updater):
         if self.tag:
             return self._apply_tag(items, log)
         ok = True
-        packages = [i.name for i in items if i.group in (GROUP_PACKAGES, GROUP_AVAILABLE_PIP)]
+        # Editable installs (key repo:...) are pulled below, never installed from PyPI
+        packages = [i.name for i in items
+                    if i.group in (GROUP_PACKAGES, GROUP_AVAILABLE_PIP) and not i.key.startswith('repo:')]
         from_release = [p for p in packages if p in self._from_release]
         if from_release:
             ok &= run_command([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', *from_release],
@@ -581,7 +612,7 @@ class PythonPackagesUpdater(Updater):
 
         for item in items:
             if item.key.startswith('repo:'):
-                path = self._repo_paths[item.name]
+                path = self._repo_paths[item.key[len('repo:'):]]
                 pulled = run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
                 ok &= pulled
                 source = self._editable_sources.get(path)

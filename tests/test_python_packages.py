@@ -26,6 +26,7 @@ from stretch4_install.updaters.python_packages import (
     PythonPackagesUpdater,
     is_newer,
     normalize,
+    tilde,
 )
 
 BODY = 'hello-robot-stretch4-body'
@@ -147,7 +148,8 @@ def test_check_without_pypi_is_incomplete(tmp_path: Path) -> None:
 
 def test_check_repos(tmp_path: Path) -> None:
     """
-    Repos behind their remote get a git pull; the editable install's repo is labelled.
+    An editable install's row reports its clone and pulls it when behind; the clone isn't listed
+    again under the repos, while other repos are.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -157,11 +159,41 @@ def test_check_repos(tmp_path: Path) -> None:
     """
     repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc1234',
             'dirty': True, 'status': gitutil.GIT_BEHIND, 'detail': '2 commit(s) behind origin/main', 'behind': 2}
+    other = dict(repo, name='stretch4_docs', path=str(tmp_path / 'stretch4_docs'), status=gitutil.GIT_OK,
+                 detail='', dirty=False)
     (tmp_path / 'stretch4_urdf').mkdir()
-    _, result = run_check(tmp_path, {BODY: '2026.1.1'}, repos=[repo])
-    item = next(i for i in result.items if i.group == GROUP_REPOS)
-    assert (item.key, item.status, item.action) == ('repo:stretch4_urdf', STATUS_UPDATE, 'Git Pull')
-    assert f'installed as {URDF}' in item.detail and 'uncommitted changes' in item.detail
+    _, result = run_check(tmp_path, {BODY: '2026.1.1'}, repos=[repo, other])
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.key, urdf.group, urdf.status, urdf.action) == \
+        ('repo:stretch4_urdf', GROUP_PACKAGES, STATUS_UPDATE, 'Git Pull')
+    assert urdf.installed == '2026.1.1 (main)'
+    assert 'editable install from' in urdf.detail and '2 commit(s) behind' in urdf.detail
+    assert 'uncommitted changes' in urdf.detail
+    repos = [(i.key, i.status) for i in result.items if i.group == GROUP_REPOS]
+    assert repos == [('repo:stretch4_docs', STATUS_OK)]
+
+
+def test_editable_install_rows(tmp_path: Path) -> None:
+    """
+    An editable install whose clone is current is up to date; one outside a git checkout says it isn't updated.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    (tmp_path / 'stretch4_urdf').mkdir()
+    _, result = run_check(tmp_path, {}, repos=[repo])
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.status, urdf.action) == (STATUS_OK, '')
+
+    _, result = run_check(tmp_path, {})
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.key, urdf.status) == (URDF, STATUS_INFO)
+    assert 'not a git checkout' in urdf.detail
 
 
 def test_check_pulls_the_install_clone(tmp_path: Path) -> None:
@@ -265,9 +297,9 @@ def test_editable_clone_outside_repos_is_pulled(tmp_path: Path) -> None:
             mock.patch.object(gitutil, 'statuses', return_value=[repo]) as statuses:
         result = updater.check()
     assert statuses.call_args.args[0] == [str(clone)]
-    item = next(i for i in result.items if i.group == GROUP_REPOS)
-    assert (item.status, item.action) == (STATUS_UPDATE, 'Git Pull')
-    assert f'installed as {URDF}' in item.detail
+    item = next(i for i in result.items if i.name == URDF)
+    assert (item.key, item.status, item.action) == (f'repo:{tilde(str(clone))}', STATUS_UPDATE, 'Git Pull')
+    assert not any(i.group == GROUP_REPOS for i in result.items)
 
     with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
         assert updater.apply([item], print)

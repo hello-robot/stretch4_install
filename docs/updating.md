@@ -43,7 +43,7 @@ stretch_update_services --auto_install --yes
 
 `stretch_update --auto_install` runs the tools in this order: Python packages first, since a newer `stretch4_body` may recommend newer firmware; the ROS workspace before the services, since the zenoh router runs from it; and firmware last.
 
-Git repos are pulled when they're behind their remote. When a package is pip installed in editable mode (`pip install -e`) from a pulled repo, it is reinstalled from it afterwards, so compiled code (e.g. `stretch4_body`) and its version follow the pull. Cloning a repo from the list of those available on GitHub also asks whether to pip install it from the clone; `--yes` answers yes.
+Git repos are pulled when they're behind their remote. A package pip installed in editable mode (`pip install -e`) is listed with the state of the repo it runs from, which is then not listed again under the repos: it shows a Git Pull when the repo is behind. After the pull, the package is reinstalled from the repo, so compiled code (e.g. `stretch4_body`) and its version follow the pull. Cloning a repo from the list of those available on GitHub also asks whether to pip install it from the clone; `--yes` answers yes.
 
 Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
 

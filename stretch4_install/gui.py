@@ -23,7 +23,6 @@ from tkinter import messagebox, ttk
 from stretch4_install.updaters import all_updaters
 from stretch4_install.updaters.base import (
     STATUS_ERROR,
-    STATUS_INFO,
     STATUS_MISSING,
     STATUS_OK,
     STATUS_UPDATE,
@@ -63,10 +62,10 @@ CHIPS = {
     'firmware': ('fw', '#bf8700'),
 }
 
-# Status -> (pill text, fg, bg) for items without an action button
+# Status -> (pill text, fg, bg) for items without an action button. Info items get no
+# pill: their detail line says what there is to know.
 PILLS = {
     STATUS_OK: ('✓ Up to date', C['green'], C['green_bg']),
-    STATUS_INFO: ('Info', C['muted'], C['grey_bg']),
     STATUS_ERROR: ('Problem', C['red'], C['red_bg']),
 }
 
@@ -545,8 +544,9 @@ class UpdaterApp:
                          wraplength=520)
 
         if not item.action:
-            pill_text, fg, bg = PILLS.get(item.status, PILLS[STATUS_INFO])
-            tk.Label(right, text=pill_text, font=self.f_small, fg=fg, bg=bg, padx=10, pady=4).pack()
+            if item.status in PILLS:
+                pill_text, fg, bg = PILLS[item.status]
+                tk.Label(right, text=pill_text, font=self.f_small, fg=fg, bg=bg, padx=10, pady=4).pack()
             return
 
         is_update = item.status in (STATUS_UPDATE, STATUS_MISSING)
