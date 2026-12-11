@@ -672,7 +672,8 @@ def test_after_update_command_not_found(tmp_path: Path) -> None:
 
 def test_tag_apply_runs_after_update_commands(tmp_path: Path) -> None:
     """
-    Installing a release asks about, and runs, the after-update commands too.
+    Installing a release asks about, and runs, the after-update commands of the packages it
+    updates; tray isn't installed, so installing it asks nothing.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -682,10 +683,34 @@ def test_tag_apply_runs_after_update_commands(tmp_path: Path) -> None:
     """
     updater, result = run_tag_check(tmp_path, {})
     items = [i for i in result.pending() if i.key in (BODY, TRAY)]
-    assert [k for k, _ in updater.questions(items)] == [f'after:{BODY}', f'after:{TRAY}']
-    updater.answers = {f'after:{TRAY}': True}
+    assert [k for k, _ in updater.questions(items)] == [f'after:{BODY}']
+    updater.answers = {f'after:{BODY}': True}
     with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
             mock.patch.object(python_packages.shutil, 'which', side_effect=lambda c, **k: f'/bin/{c}'):
         assert updater.apply(items, print)
-    assert [c.args[0] for c in run.call_args_list][-1] == ['/bin/stretch_tray', '--factory_reset']
-    assert not any(c.args[0][0] == '/bin/stretch_body_server' for c in run.call_args_list)
+    assert [c.args[0] for c in run.call_args_list][-1] == ['/bin/stretch_body_server', '--restart']
+    assert not any(c.args[0][0] == '/bin/stretch_tray' for c in run.call_args_list)
+
+
+def test_fresh_install_asks_no_after_update_questions(tmp_path: Path) -> None:
+    """
+    Installing stretch4_body and stretch4_tray for the first time (as stretch_install_new_robot.sh
+    does with --auto_install --yes) offers no after-update commands: no server runs yet to restart.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path), install_clone=str(tmp_path / 'none'))
+    with mock.patch.object(python_packages, 'installed_packages', return_value={}), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value={'version': '2026.3.1', 'summary': ''}), \
+            mock.patch.object(gitutil, 'statuses', return_value=[]), \
+            mock.patch.object(gitutil, 'default_branches', return_value=[]):
+        result = updater.check()
+    items = result.pending()
+    assert {BODY, TRAY} <= {normalize(i.name) for i in items}
+    assert updater.questions(items) == []

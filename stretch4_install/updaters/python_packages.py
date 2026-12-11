@@ -607,10 +607,14 @@ class PythonPackagesUpdater(Updater):
 
         Returns:
             Normalized package names: those installed with pip, and the editable installs
-            of the repos pulled.
+            of the repos pulled. Packages not installed yet are left out: a fresh install
+            (e.g. by stretch_install_new_robot.sh) has no server running to restart, nor
+            configuration to reset.
         """
         out = set()
         for i in items:
+            if not i.installed:
+                continue
             if i.key.startswith('repo:'):
                 pkg = self._editable_packages.get(self._repo_paths.get(i.key[len('repo:'):], ''))
                 if pkg:
