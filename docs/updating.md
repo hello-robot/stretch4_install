@@ -4,7 +4,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 
 | Command | Updates |
 |---|---|
-| `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`) from PyPI, and the git repos in `~/repos` |
+| `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`, `hello-robot-stretch4-install` itself included) from PyPI, the git repos in `~/repos`, and the `~/stretch4_install` clone |
 | `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it |
 | `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
@@ -58,7 +58,7 @@ This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also ta
 
 | Part | With `--tag` |
 |---|---|
-| Python packages | The core `hello-robot-stretch4-*` packages, `hello-robot-stretch4-install` included, are built from the tag on GitHub rather than installed from PyPI. `stretch4_body` and `stretch4_pyhesai_wrapper` are compiled, which takes a while. Editable installs are left alone, and `~/repos` isn't changed |
+| Python packages | The core `hello-robot-stretch4-*` packages, `hello-robot-stretch4-install` included, are built from the tag on GitHub rather than installed from PyPI. `stretch4_body` and `stretch4_pyhesai_wrapper` are compiled, which takes a while. Editable installs are left alone, and `~/repos` and `~/stretch4_install` aren't changed |
 | ROS 2 workspace | Each hello-robot repo in the `.repos` file is checked out at the tag, then the workspace is rebuilt. Third-party repos stay on their `.repos` branch |
 | Services | Installed from the scripts of the tagged `hello-robot-stretch4-install`, which the Python packages step installs first |
 | Firmware | Built from the tag of `~/repos/stretch_firmware_ii` with its `compile_and_upload.py`, then each board is verified and each stepper gets its calibration written back to flash, as `REx_firmware_updater` does. `stretch_firmware_ii` is private: without a clone in `~/repos`, the tag is ignored for firmware and the latest release binaries are used, with a warning |

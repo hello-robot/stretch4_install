@@ -1,5 +1,6 @@
 """
-stretch_update_python_packages: Stretch 4 pip packages and the git repos in ~/repos.
+stretch_update_python_packages: Stretch 4 pip packages, the git repos in ~/repos, and the
+~/stretch4_install clone.
 
 With --tag, the core packages are built from that release tag of their GitHub repos
 instead. A later run without --tag reinstalls them from PyPI.
@@ -51,12 +52,11 @@ CORE_PACKAGES = (
     'hello-robot-stretch4-kinematics',
     'hello-robot-stretch4-pyhesai-wrapper',
     'hello-robot-stretch4-tray',
-    'hello-robot-stretch4-flying-gripper',
     'hello-robot-stretch4-install',
 )
 
 GROUP_PACKAGES = 'Installed packages'
-GROUP_REPOS = 'Git repos in ~/repos'
+GROUP_REPOS = 'Git repos'
 GROUP_AVAILABLE_PIP = 'Available on PyPI'
 GROUP_AVAILABLE_GIT = 'Available on GitHub'
 
@@ -228,26 +228,32 @@ def github_repos() -> list[dict]:
 
 
 class PythonPackagesUpdater(Updater):
-    """Updates the hello-robot-stretch4-* pip packages and pulls the git repos in ~/repos."""
+    """
+    Updates the hello-robot-stretch4-* pip packages (hello-robot-stretch4-install included),
+    and pulls the git repos in ~/repos and the ~/stretch4_install clone.
+    """
 
     name = 'python_packages'
     command = 'stretch_update_python_packages'
     title = 'Python Packages'
     description = ('Install and update the Stretch 4 Python packages (hello-robot-stretch4-*) from PyPI, '
-                   'and pull the git repos in ~/repos.')
+                   'and pull the git repos in ~/repos and ~/stretch4_install.')
 
-    def __init__(self, repos_dir: str | None = None) -> None:
+    def __init__(self, repos_dir: str | None = None, install_clone: str | None = None) -> None:
         """
         Initialize the updater.
 
         Args:
             repos_dir: Folder of git repos to check, or None for ~/repos.
+            install_clone: The stretch4_install clone the install guide has users make,
+                or None for ~/stretch4_install. It is checked when it is a git checkout.
 
         Returns:
             None.
         """
         super().__init__()
         self.repos_dir = repos_dir or home_path('repos')
+        self.install_clone = install_clone or home_path('stretch4_install')
         self._clone_urls: dict[str, str] = {}
         self._repo_paths: dict[str, str] = {}
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
@@ -270,6 +276,9 @@ class PythonPackagesUpdater(Updater):
         revisions = installed_git_revisions()
         self._from_release = set()
         repo_paths = gitutil.repos_in(self.repos_dir)
+        clone = self._install_clone(repo_paths)
+        if clone:
+            repo_paths = repo_paths + [clone]
 
         with ThreadPoolExecutor(max_workers=16) as pool:
             gh_future = pool.submit(github_repos)
@@ -326,6 +335,9 @@ class PythonPackagesUpdater(Updater):
 
         self._repo_paths = {}
         for r in repos:
+            if clone and r['path'] == clone:
+                # Named by its path, since ~/repos may hold another repo of the same name
+                r = dict(r, name=clone.replace(os.path.expanduser('~'), '~', 1))
             self._repo_paths[r['name']] = r['path']
             pkg = editable_dirs.get(os.path.realpath(r['path']))
             where = r['branch'] or r['sha']
@@ -356,6 +368,9 @@ class PythonPackagesUpdater(Updater):
 
         local_names = {os.path.basename(p).lower() for p in os.listdir(self.repos_dir)} \
             if os.path.isdir(self.repos_dir) else set()
+        if clone:
+            # Don't offer a second clone of stretch4_install in ~/repos
+            local_names.add(os.path.basename(clone.rstrip('/')).lower())
         self._clone_urls = {}
         for r in gh:
             if r['name'].lower() in local_names:
@@ -364,6 +379,23 @@ class PythonPackagesUpdater(Updater):
             result.items.append(UpdateItem(key=f'clone:{r["name"]}', name=r['name'], status=STATUS_OPTIONAL,
                                            detail=r['description'], group=GROUP_AVAILABLE_GIT, action='Clone'))
         return result
+
+    def _install_clone(self, repo_paths: list[str]) -> str | None:
+        """
+        The stretch4_install clone to check alongside ~/repos.
+
+        Args:
+            repo_paths: The repos already found in ~/repos.
+
+        Returns:
+            The clone's path, or None if it isn't a git checkout or is one of repo_paths.
+        """
+        clone = self.install_clone
+        if not os.path.exists(os.path.join(clone, '.git')):
+            return None
+        if os.path.realpath(clone) in {os.path.realpath(p) for p in repo_paths}:
+            return None
+        return clone
 
     def _check_tag(self) -> CheckResult:
         """
