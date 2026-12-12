@@ -1,6 +1,9 @@
 """
 stretch_update_ros_workspace: the ROS 2 workspace (~/ament_ws) and its repos.
 
+Hello Robot's other public ROS 2 repos on GitHub are offered too, to clone into the
+workspace's src folder (stretch_update_python_packages leaves them out of ~/repos).
+
 With --tag, each hello-robot repo in the .repos file is checked out at that release tag
 instead. A later run without --tag puts repos sitting at a release tag back on their
 .repos branch.
@@ -21,6 +24,7 @@ from stretch4_install.updaters.base import (
     STATUS_INFO,
     STATUS_MISSING,
     STATUS_OK,
+    STATUS_OPTIONAL,
     STATUS_UPDATE,
     CheckResult,
     Log,
@@ -33,6 +37,7 @@ ROS_DISTRO = 'jazzy'
 REPOS_FILE = f'stretch_ros2_{ROS_DISTRO}.repos'
 GROUP_WORKSPACE = 'Workspace'
 GROUP_REPOS = 'Repos in the workspace'
+GROUP_AVAILABLE_GIT = 'Available on GitHub'
 WORKSPACE_KEY = 'workspace'
 
 
@@ -82,6 +87,41 @@ def read_repos_file(path: str) -> dict[str, dict[str, str]]:
     return repos
 
 
+def repos_file_names() -> set[str]:
+    """
+    The repos the workspace's .repos file lists.
+
+    Returns:
+        Their folder names, lowercased; empty if the file can't be read.
+    """
+    try:
+        return {name.lower() for name in read_repos_file(str(factory_os_dir() / REPOS_FILE))}
+    except OSError:
+        return set()
+
+
+def is_ros_repo(repo: dict, ros_names: set[str]) -> bool:
+    """
+    Whether a GitHub repo holds ROS 2 packages, so belongs in the workspace rather than ~/repos.
+
+    Args:
+        repo: A repo as github_repos() lists it.
+        ros_names: The lowercased repo names of the .repos file.
+
+    Returns:
+        True if the .repos file lists it or it has a package.xml (its 'ros_packages').
+        When that is unknown, True if its name has a 'ros' or 'ros2' part (e.g.
+        stretch4_ros2) or it has a ros or ros2 topic on GitHub.
+    """
+    name = repo['name'].lower()
+    if name in ros_names:
+        return True
+    if repo.get('ros_packages') is not None:
+        return bool(repo['ros_packages'])
+    return (re.search(r'(^|[_-])ros2?([_-]|$)', name) is not None
+            or bool({'ros', 'ros2'} & {t.lower() for t in repo.get('topics') or []}))
+
+
 def release_tag_at_head(repo: str) -> str | None:
     """
     The release tag a repo's checkout is at, if any.
@@ -104,7 +144,8 @@ class RosWorkspaceUpdater(Updater):
     command = 'stretch_update_ros_workspace'
     title = 'ROS 2 Workspace'
     description = ('Create the Stretch ROS 2 workspace (~/ament_ws), or pull its repos, '
-                   'install their dependencies and rebuild it.')
+                   'install their dependencies and rebuild it. Hello Robot\'s other ROS 2 repos '
+                   'can be cloned into it.')
 
     def __init__(self, ws: str | None = None) -> None:
         """
@@ -121,6 +162,8 @@ class RosWorkspaceUpdater(Updater):
         self.repos_file = str(factory_os_dir() / REPOS_FILE)
         # The .repos file as the latest check read it
         self._expected: dict[str, dict[str, str]] = {}
+        # Item key -> clone URL of the ROS 2 repos available on GitHub
+        self._clone_urls: dict[str, str] = {}
 
     @property
     def src(self) -> str:
@@ -195,11 +238,41 @@ class RosWorkspaceUpdater(Updater):
                     key=name, name=name, status=STATUS_MISSING, group=GROUP_REPOS, available=spec.get('version', ''),
                     detail=f'in {REPOS_FILE} but not in the workspace', action='Clone', needs_terminal=True))
 
+        self._add_available(result, present | set(expected))
+
         unreachable = [s['name'] for s in statuses if s['status'] == gitutil.GIT_UNREACHABLE]
         if unreachable:
             result.warnings.append("Couldn't reach the remote of: " + ', '.join(unreachable))
             result.complete = False
         return result
+
+    def _add_available(self, result: CheckResult, known: set[str]) -> None:
+        """
+        List Hello Robot's ROS 2 repos on GitHub that aren't in the workspace, to clone into it.
+
+        Args:
+            result: The result to add the items to.
+            known: Repos in the workspace or its .repos file, which are listed already.
+
+        Returns:
+            None.
+        """
+        from stretch4_install.updaters.python_packages import github_repos
+        self._clone_urls = {}
+        try:
+            gh = github_repos()
+        except Exception as e:
+            result.warnings.append(f"Couldn't reach GitHub, so available ROS 2 repos are not listed ({e}).")
+            return
+        known_lower = {n.lower() for n in known}
+        ros_names = {n.lower() for n in self._expected}
+        for r in gh:
+            if r['name'].lower() in known_lower or not is_ros_repo(r, ros_names):
+                continue
+            key = f'clone:{r["name"]}'
+            self._clone_urls[key] = r['url']
+            result.items.append(UpdateItem(key=key, name=r['name'], status=STATUS_OPTIONAL, detail=r['description'],
+                                           group=GROUP_AVAILABLE_GIT, action='Clone', needs_terminal=True))
 
     def _check_tag(self, result: CheckResult) -> CheckResult:
         """
@@ -317,6 +390,10 @@ class RosWorkspaceUpdater(Updater):
                 ok &= run_command(['git', 'checkout', item.available], log, cwd=path, env=gitutil.GIT_ENV)
                 ok &= run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
                 ok &= run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=path,
+                                  env=gitutil.GIT_ENV)
+            elif item.key in self._clone_urls:
+                # A ROS 2 repo from GitHub, at its default branch
+                ok &= run_command(['git', 'clone', '--recurse-submodules', self._clone_urls[item.key], path], log,
                                   env=gitutil.GIT_ENV)
             elif item.action == 'Clone':
                 spec = expected[item.name]

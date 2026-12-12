@@ -5,7 +5,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 | Command | Updates |
 |---|---|
 | `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`, `hello-robot-stretch4-install` itself included) from PyPI, and pulls the git repos in `~/repos`, the `~/stretch4_install` clone and the clones that editable installs run from |
-| `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it |
+| `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it. Hello Robot's other ROS 2 repos can be cloned into its `src` folder |
 | `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
 | `stretch_update` | All of the above. Opens a GUI unless `--check`, `--auto_install`, `--tag` or `--list-tags` is given |
@@ -44,6 +44,8 @@ stretch_update_services --auto_install --yes
 `stretch_update --auto_install` runs the tools in this order: Python packages first, since a newer `stretch4_body` may recommend newer firmware; the ROS workspace before the services, since the zenoh router runs from it; and firmware last.
 
 Git repos are pulled when they're behind their remote. A package pip installed in editable mode (`pip install -e`) is listed with the state of the repo it runs from, which is then not listed again under the repos: it shows a Git Pull when the repo is behind. After the pull, the package is reinstalled from the repo, so compiled code (e.g. `stretch4_body`) and its version follow the pull. A repo that isn't on its remote's default branch (e.g. `main`) is switched to it: it is checked out on the default branch and pulled, and an editable install from it is reinstalled. Your other branch is kept. A repo with uncommitted changes is never switched: it is reported as a problem and its update fails until you commit or stash them. Cloning a repo from the list of those available on GitHub also asks whether to pip install it from the clone; `--yes` answers yes.
+
+ROS 2 repos are cloned into the workspace's `src` folder rather than `~/repos`, and the workspace is rebuilt: `stretch_update_ros_workspace` lists them, not `stretch_update_python_packages`. A repo counts as ROS 2 when it is in the workspace's `.repos` file or has a `package.xml`. Which repos have one is cached in `~/.cache/stretch4_install`, and looked up again when a repo is pushed to. If GitHub can't be asked, a repo whose name has a `ros` or `ros2` part (e.g. `stretch4_ros2`) counts as ROS 2.
 
 Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
 

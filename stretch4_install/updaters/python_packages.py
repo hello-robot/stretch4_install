@@ -241,12 +241,79 @@ def tilde(path: str) -> str:
     return '~' + path[len(home):] if path == home or path.startswith(home + os.sep) else path
 
 
+def _ros_cache_path() -> str:
+    """
+    Path of the cache of which GitHub repos hold ROS 2 packages.
+
+    Returns:
+        The path, in $XDG_CACHE_HOME or ~/.cache.
+    """
+    cache = os.environ.get('XDG_CACHE_HOME') or home_path('.cache')
+    return os.path.join(cache, 'stretch4_install', 'github_ros_repos.json')
+
+
+def has_ros_packages(name: str, branch: str) -> bool | None:
+    """
+    Whether a GitHub repo holds ROS 2 packages: a package.xml anywhere in its tree.
+
+    Args:
+        name: Repo name in the GITHUB_ORG organization.
+        branch: The branch to look at.
+
+    Returns:
+        True or False, or None if GitHub couldn't be asked (e.g. its rate limit was hit).
+    """
+    try:
+        tree = _get_json(f'https://api.github.com/repos/{GITHUB_ORG}/{name}/git/trees/{branch}?recursive=1')
+    except Exception:
+        return None
+    return any(re.search(r'(^|/)package\.xml$', e.get('path', '')) for e in tree.get('tree') or [])
+
+
+def mark_ros_repos(repos: list[dict]) -> None:
+    """
+    Set each repo's 'ros_packages' to has_ros_packages(), or None when unknown.
+
+    Answers are cached until the repo is pushed to again, since GitHub allows 60 API
+    requests an hour without a token.
+
+    Args:
+        repos: Repos as github_repos() lists them; changed in place.
+
+    Returns:
+        None.
+    """
+    path = _ros_cache_path()
+    try:
+        with open(path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    stale = [r for r in repos if (cache.get(r['name']) or {}).get('pushed_at') != r.get('pushed_at')]
+    if stale:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            found = list(pool.map(lambda r: has_ros_packages(r['name'], r.get('branch') or 'HEAD'), stale))
+        for r, ros in zip(stale, found):
+            if ros is not None:
+                cache[r['name']] = {'pushed_at': r.get('pushed_at'), 'ros_packages': ros}
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                json.dump(cache, f, indent=1)
+        except OSError:
+            pass
+    for r in repos:
+        entry = cache.get(r['name']) or {}
+        r['ros_packages'] = entry.get('ros_packages') if entry.get('pushed_at') == r.get('pushed_at') else None
+
+
 def github_repos() -> list[dict]:
     """
     List Hello Robot's public, non-archived Stretch 4 repos.
 
     Returns:
-        Dicts with name, description and url, sorted by name.
+        Dicts with name, description, url, topics, branch (the default one), pushed_at
+        and ros_packages (see mark_ros_repos()), sorted by name.
     """
     repos, page = [], 1
     while True:
@@ -255,9 +322,13 @@ def github_repos() -> list[dict]:
         if len(batch) < 100:
             break
         page += 1
-    return sorted(({'name': r['name'], 'description': r.get('description') or '', 'url': r['clone_url']}
-                   for r in repos if r['name'].lower().startswith(REPO_PREFIX) and not r.get('archived')),
-                  key=lambda r: r['name'].lower())
+    out = sorted(({'name': r['name'], 'description': r.get('description') or '', 'url': r['clone_url'],
+                   'topics': r.get('topics') or [], 'branch': r.get('default_branch') or '',
+                   'pushed_at': r.get('pushed_at') or ''}
+                  for r in repos if r['name'].lower().startswith(REPO_PREFIX) and not r.get('archived')),
+                 key=lambda r: r['name'].lower())
+    mark_ros_repos(out)
+    return out
 
 
 class PythonPackagesUpdater(Updater):
@@ -309,6 +380,8 @@ class PythonPackagesUpdater(Updater):
         """
         if self.tag:
             return self._check_tag()
+        # stretch_update_ros_workspace offers the ROS 2 repos, to clone into the workspace
+        from stretch4_install.updaters.ros_workspace import is_ros_repo, repos_file_names
         result = CheckResult()
         installed = installed_packages()
         revisions = installed_git_revisions()
@@ -323,7 +396,8 @@ class PythonPackagesUpdater(Updater):
             repo_future = pool.submit(gitutil.statuses, repo_paths)
             default_future = pool.submit(gitutil.default_branches, repo_paths)
             try:
-                gh = gh_future.result()
+                ros_names = repos_file_names()
+                gh = [r for r in gh_future.result() if not is_ros_repo(r, ros_names)]
             except Exception as e:
                 gh = []
                 result.warnings.append(f"Couldn't reach GitHub, so available repos are not listed ({e}).")

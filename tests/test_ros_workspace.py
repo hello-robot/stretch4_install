@@ -6,7 +6,7 @@ from unittest import mock
 
 import pytest
 
-from stretch4_install.updaters import gitutil, ros_workspace
+from stretch4_install.updaters import gitutil, python_packages, ros_workspace
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     EXIT_UP_TO_DATE,
@@ -15,9 +15,16 @@ from stretch4_install.updaters.base import (
     STATUS_INFO,
     STATUS_MISSING,
     STATUS_OK,
+    STATUS_OPTIONAL,
     STATUS_UPDATE,
 )
-from stretch4_install.updaters.ros_workspace import WORKSPACE_KEY, RosWorkspaceUpdater, workspace_dir
+from stretch4_install.updaters.ros_workspace import (
+    GROUP_AVAILABLE_GIT,
+    WORKSPACE_KEY,
+    RosWorkspaceUpdater,
+    is_ros_repo,
+    workspace_dir,
+)
 
 REPOS_FILE = """repositories:
   stretch4_ros2:
@@ -44,6 +51,33 @@ def git_status(name: str, status: str) -> dict:
     """
     return {'name': name, 'path': f'/ws/src/{name}', 'branch': 'jazzy', 'sha': 'abc1234', 'dirty': False,
             'status': status, 'detail': '', 'behind': 0}
+
+
+def gh_repo(name: str, topics: list[str] | None = None) -> dict:
+    """
+    Build a github_repos() entry.
+
+    Args:
+        name: Repo name.
+        topics: Its GitHub topics.
+
+    Returns:
+        The repo dict.
+    """
+    return {'name': name, 'description': f'{name} description', 'url': f'https://example.com/{name}.git',
+            'topics': topics or []}
+
+
+@pytest.fixture(autouse=True)
+def github() -> mock.MagicMock:
+    """
+    Replace the GitHub listing, so no test reaches the network; it lists nothing unless a test sets it.
+
+    Returns:
+        The mock of github_repos.
+    """
+    with mock.patch.object(python_packages, 'github_repos', return_value=[]) as gh:
+        yield gh
 
 
 @pytest.fixture
@@ -175,6 +209,99 @@ def test_apply_clones_pulls_then_rebuilds(workspace: RosWorkspaceUpdater) -> Non
                        os.path.join(workspace.src, 'other_repo')]
     assert cmds[3][:2] == ['bash', '-c'] and 'rosdep install' in cmds[3][2] and 'colcon build' in cmds[3][2]
     assert len(cmds) == 4
+
+
+@pytest.mark.parametrize('name, topics, ros', [
+    ('stretch4_ros2', [], True),
+    ('stretch4_ros2_extras', [], True),
+    ('stretch4_ros', [], True),
+    ('stretch4_web_teleop', [], True),       # In the .repos file
+    ('stretch4_nav', ['ros2'], True),
+    ('stretch4_body', [], False),
+    ('stretch4_rosetta', [], False),
+    ('stretch4_macros', [], False),
+])
+def test_is_ros_repo_by_name(name: str, topics: list[str], ros: bool) -> None:
+    """
+    Without a package.xml lookup, ROS 2 repos are told apart by the .repos file, a ros or ros2 part of
+    their name, or a GitHub topic.
+
+    Args:
+        name: Repo name.
+        topics: Its GitHub topics.
+        ros: Whether it is a ROS 2 repo.
+
+    Returns:
+        None.
+    """
+    assert is_ros_repo(gh_repo(name, topics), {'stretch4_web_teleop'}) == ros
+
+
+@pytest.mark.parametrize('name, ros_packages, ros', [
+    ('stretch4_rtabmap', True, True),           # Found by its package.xml, whatever its name
+    ('stretch4_ros2_docs', False, False),       # No package.xml: not ROS, despite its name
+    ('stretch4_web_teleop', False, True),       # The .repos file wins
+])
+def test_is_ros_repo_by_package_xml(name: str, ros_packages: bool, ros: bool) -> None:
+    """
+    A known package.xml answer decides, except for repos in the .repos file.
+
+    Args:
+        name: Repo name.
+        ros_packages: Whether it has a package.xml.
+        ros: Whether it is a ROS 2 repo.
+
+    Returns:
+        None.
+    """
+    assert is_ros_repo(dict(gh_repo(name), ros_packages=ros_packages), {'stretch4_web_teleop'}) == ros
+
+
+def test_ros_repos_on_github_clone_into_src(workspace: RosWorkspaceUpdater, github: mock.MagicMock) -> None:
+    """
+    ROS 2 repos on GitHub that the workspace lacks are optional clones into src, followed by a rebuild;
+    repos in the workspace or the .repos file, and non-ROS repos, aren't offered.
+
+    Args:
+        workspace: The workspace fixture.
+        github: The GitHub listing mock.
+
+    Returns:
+        None.
+    """
+    github.return_value = [gh_repo('stretch4_ros2'), gh_repo('stretch4_ros2_extras'), gh_repo('stretch4_body'),
+                           gh_repo('stretch4_present_ros2')]
+    statuses = [git_status('stretch4_ros2', gitutil.GIT_OK), git_status('stretch4_present_ros2', gitutil.GIT_OK)]
+    with mock.patch.object(gitutil, 'statuses', return_value=statuses):
+        result = workspace.check()
+    available = [i for i in result.items if i.group == GROUP_AVAILABLE_GIT]
+    assert [(i.key, i.status, i.action) for i in available] == \
+        [('clone:stretch4_ros2_extras', STATUS_OPTIONAL, 'Clone')]
+    assert not any(i.key in ('clone:stretch4_ros2_extras',) for i in result.pending())
+
+    with mock.patch.object(ros_workspace, 'run_command', return_value=True) as run:
+        assert workspace.apply(available, print)
+    cmds = [c.args[0] for c in run.call_args_list]
+    assert cmds[0] == ['git', 'clone', '--recurse-submodules', 'https://example.com/stretch4_ros2_extras.git',
+                       os.path.join(workspace.src, 'stretch4_ros2_extras')]
+    assert 'colcon build' in cmds[1][2] and len(cmds) == 2
+
+
+def test_check_without_github_warns(workspace: RosWorkspaceUpdater, github: mock.MagicMock) -> None:
+    """
+    An unreachable GitHub is a warning, not a failed check.
+
+    Args:
+        workspace: The workspace fixture.
+        github: The GitHub listing mock.
+
+    Returns:
+        None.
+    """
+    github.side_effect = OSError('offline')
+    with mock.patch.object(gitutil, 'statuses', return_value=[git_status('stretch4_ros2', gitutil.GIT_OK)]):
+        result = workspace.check()
+    assert any('GitHub' in w for w in result.warnings)
 
 
 def test_apply_does_not_rebuild_after_failed_pull(workspace: RosWorkspaceUpdater) -> None:
