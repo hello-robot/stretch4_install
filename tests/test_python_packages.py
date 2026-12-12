@@ -599,3 +599,118 @@ def test_tag_apply_builds_from_the_tag(tmp_path: Path) -> None:
     with mock.patch.object(python_packages, 'run_command', return_value=False) as run:
         assert not updater.apply(items, print)
     assert run.call_count == 1
+
+
+def test_after_update_commands_are_offered_and_run(tmp_path: Path) -> None:
+    """
+    Updating stretch4_body (from PyPI) and stretch4_tray (an editable clone) asks whether to run
+    their after-update commands; those answered yes run once the update succeeded.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    tray = str(tmp_path / 'stretch4_tray')
+    (tmp_path / 'stretch4_tray' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_tray', 'path': tray, 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_BEHIND, 'detail': '', 'behind': 1}
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path), install_clone=str(tmp_path / 'none'))
+    installed = {BODY: (BODY, '2026.1.1', None), TRAY: (TRAY, '2026.1.1', tray)}
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value={'version': '2026.3.1', 'summary': ''}), \
+            mock.patch.object(gitutil, 'statuses', return_value=[repo]), \
+            mock.patch.object(gitutil, 'default_branches', return_value=['main']):
+        result = updater.check()
+    body = next(i for i in result.items if i.key == BODY)
+    tray_item = next(i for i in result.items if i.key == 'repo:stretch4_tray')
+    urdf = next(i for i in result.items if i.key == URDF)
+
+    keys = [k for k, _ in updater.questions([body, tray_item, urdf])]
+    assert keys == [f'after:{BODY}', f'after:{TRAY}']
+    assert updater.questions([urdf]) == []
+    question = dict(updater.questions([body]))[f'after:{BODY}']
+    assert 'stretch_body_server --restart' in question
+
+    updater.answers = {f'after:{BODY}': True, f'after:{TRAY}': True}
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(python_packages.shutil, 'which', side_effect=lambda c, **k: f'/bin/{c}'):
+        assert updater.apply([body, tray_item], print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls[-2:] == [['/bin/stretch_body_server', '--restart'], ['/bin/stretch_tray', '--factory_reset']]
+
+    # Answered no, or the update failed: nothing runs
+    updater.answers = {f'after:{BODY}': False, f'after:{TRAY}': True}
+    with mock.patch.object(python_packages, 'run_command', side_effect=lambda cmd, *a, **k: cmd[1] != 'pull') \
+            as run, mock.patch.object(python_packages.shutil, 'which', side_effect=lambda c, **k: f'/bin/{c}'):
+        assert not updater.apply([body, tray_item], print)
+    assert not any(c.args[0][0].startswith('/bin/') for c in run.call_args_list)
+
+
+def test_after_update_command_not_found(tmp_path: Path) -> None:
+    """
+    A command that can't be found is reported and fails the update.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater, result = run_check(tmp_path, {BODY: '2026.3.1'})
+    body = next(i for i in result.items if i.key == BODY)
+    updater.answers = {f'after:{BODY}': True}
+    lines = []
+    with mock.patch.object(python_packages, 'run_command', return_value=True), \
+            mock.patch.object(python_packages.shutil, 'which', return_value=None):
+        assert not updater.apply([body], lines.append)
+    assert any('stretch_body_server --restart yourself' in line for line in lines)
+
+
+def test_tag_apply_runs_after_update_commands(tmp_path: Path) -> None:
+    """
+    Installing a release asks about, and runs, the after-update commands of the packages it
+    updates; tray isn't installed, so installing it asks nothing.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater, result = run_tag_check(tmp_path, {})
+    items = [i for i in result.pending() if i.key in (BODY, TRAY)]
+    assert [k for k, _ in updater.questions(items)] == [f'after:{BODY}']
+    updater.answers = {f'after:{BODY}': True}
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(python_packages.shutil, 'which', side_effect=lambda c, **k: f'/bin/{c}'):
+        assert updater.apply(items, print)
+    assert [c.args[0] for c in run.call_args_list][-1] == ['/bin/stretch_body_server', '--restart']
+    assert not any(c.args[0][0] == '/bin/stretch_tray' for c in run.call_args_list)
+
+
+def test_fresh_install_asks_no_after_update_questions(tmp_path: Path) -> None:
+    """
+    Installing stretch4_body and stretch4_tray for the first time (as stretch_install_new_robot.sh
+    does with --auto_install --yes) offers no after-update commands: no server runs yet to restart.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path), install_clone=str(tmp_path / 'none'))
+    with mock.patch.object(python_packages, 'installed_packages', return_value={}), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value={'version': '2026.3.1', 'summary': ''}), \
+            mock.patch.object(gitutil, 'statuses', return_value=[]), \
+            mock.patch.object(gitutil, 'default_branches', return_value=[]):
+        result = updater.check()
+    items = result.pending()
+    assert {BODY, TRAY} <= {normalize(i.name) for i in items}
+    assert updater.questions(items) == []

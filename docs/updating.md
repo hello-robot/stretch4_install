@@ -47,6 +47,8 @@ Git repos are pulled when they're behind their remote. A package pip installed i
 
 ROS 2 repos are cloned into the workspace's `src` folder rather than `~/repos`, and the workspace is rebuilt: `stretch_update_ros_workspace` lists them, not `stretch_update_python_packages`. A repo counts as ROS 2 when it is in the workspace's `.repos` file or has a `package.xml`. Which repos have one is cached in `~/.cache/stretch4_install`, and looked up again when a repo is pushed to. If GitHub can't be asked, a repo whose name has a `ros` or `ros2` part (e.g. `stretch4_ros2`) counts as ROS 2.
 
+When `stretch4_body` is updated, you're asked whether to restart the Stretch Body Server (`stretch_body_server --restart`) so it runs the new code. When `stretch4_tray` is updated, you're asked whether to reset the tray to its new default configuration (`stretch_tray --factory_reset`, which backs up the current one). Both are asked before installing and run once the update succeeds; `--yes` answers yes. Neither is asked when the package is being installed for the first time.
+
 Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
 
 ## Installing a release

@@ -111,6 +111,12 @@ def flash_board(repo: str, device: str, steps: Any) -> bool:
         True if the board flashed, came back at the target version and, for a stepper,
         got its calibration back.
     """
+    if device == 'hello-esp32':
+        # A stale udev rule (wrong serial) keeps /dev/hello-esp32 from appearing: re-pin it to
+        # the board on the bus first. Older stretch4_body has no such check.
+        from stretch4_body.core.factory import hello_device_utils as hdu
+        if hasattr(hdu, 'ensure_esp32_udev'):
+            hdu.ensure_esp32_udev(timeout=5.0)
     # Read before flashing: flash_stepper_calibration() writes it back
     steps.stepper_type = None
     steps.extract_stepper_type(device)

@@ -8,6 +8,9 @@ isn't on its remote's default branch is switched to it, unless it has uncommitte
 changes: then it is reported as a problem and left as it is. Cloning a
 repo asks whether to pip install it from the clone as well.
 
+Updating stretch4_body asks whether to restart the Stretch Body Server, and updating
+stretch4_tray whether to reset the tray to its default configuration (AFTER_UPDATE).
+
 With --tag, the core packages are built from that release tag of their GitHub repos
 instead. A later run without --tag reinstalls them from PyPI.
 """
@@ -17,7 +20,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
+import sysconfig
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import Distribution, distributions
@@ -60,6 +65,15 @@ CORE_PACKAGES = (
     'hello-robot-stretch4-tray',
     'hello-robot-stretch4-install',
 )
+
+# Package -> (command offered once it is updated, what the command does)
+AFTER_UPDATE = {
+    'hello-robot-stretch4-body': (['stretch_body_server', '--restart'],
+                                  'Restart the Stretch Body Server, so it runs the new stretch4_body'),
+    'hello-robot-stretch4-tray': (['stretch_tray', '--factory_reset'],
+                                  'Reset the Stretch tray to the new default configuration '
+                                  '(the current one is backed up)'),
+}
 
 GROUP_PACKAGES = 'Installed packages'
 GROUP_REPOS = 'Git repos'
@@ -365,6 +379,10 @@ class PythonPackagesUpdater(Updater):
         self._editable_sources: dict[str, str] = {}
         # Repo path -> (current branch, default branch) of clones to switch
         self._switches: dict[str, tuple[str, str]] = {}
+        # Repo path -> name of the editable install that runs from it
+        self._editable_packages: dict[str, str] = {}
+        # Normalized names of the packages the latest apply() updated
+        self._updated: set[str] = set()
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
         self._from_release: set[str] = set()
 
@@ -413,7 +431,7 @@ class PythonPackagesUpdater(Updater):
             result.warnings.append("Couldn't reach PyPI, so package updates were not checked.")
             result.complete = False
 
-        self._repo_paths, self._editable_sources, self._switches = {}, {}, {}
+        self._repo_paths, self._editable_sources, self._switches, self._editable_packages = {}, {}, {}, {}
         repo_by_real = {}
         for r in repos:
             r = dict(r, default_branch=defaults.get(r['path'], ''))
@@ -439,6 +457,7 @@ class PythonPackagesUpdater(Updater):
                 if r is not None and top not in claimed:
                     claimed.add(top)
                     self._editable_sources[r['path']] = local
+                    self._editable_packages[r['path']] = display
                     item.key = f'repo:{r["name"]}'
                     item.installed = f'{version} ({r["branch"] or r["sha"]})' if version else r['branch'] or r['sha']
                     self._set_git_status(item, r)
@@ -579,9 +598,35 @@ class PythonPackagesUpdater(Updater):
             out.append(path)
         return out
 
+    def _packages_of(self, items: list[UpdateItem]) -> set[str]:
+        """
+        The packages that installing some items updates.
+
+        Args:
+            items: Items from the latest check().
+
+        Returns:
+            Normalized package names: those installed with pip, and the editable installs
+            of the repos pulled. Packages not installed yet are left out: a fresh install
+            (e.g. by stretch_install_new_robot.sh) has no server running to restart, nor
+            configuration to reset.
+        """
+        out = set()
+        for i in items:
+            if not i.installed:
+                continue
+            if i.key.startswith('repo:'):
+                pkg = self._editable_packages.get(self._repo_paths.get(i.key[len('repo:'):], ''))
+                if pkg:
+                    out.add(normalize(pkg))
+            elif i.group in (GROUP_PACKAGES, GROUP_AVAILABLE_PIP):
+                out.add(normalize(i.name))
+        return out
+
     def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
         """
-        Ask, for each repo to clone, whether to pip install it from the clone too.
+        Ask, for each repo to clone, whether to pip install it from the clone too, and for
+        each package of AFTER_UPDATE being updated, whether to run its command afterwards.
 
         Args:
             items: The items about to be installed.
@@ -589,9 +634,38 @@ class PythonPackagesUpdater(Updater):
         Returns:
             (key, question) pairs; see Updater.questions().
         """
-        return [(f'pip:{i.key}', f'Also pip install {i.name} from its clone (pip install -e), '
-                                 'in place of any version from PyPI?')
-                for i in items if i.key.startswith('clone:')]
+        out = [(f'pip:{i.key}', f'Also pip install {i.name} from its clone (pip install -e), '
+                                'in place of any version from PyPI?')
+               for i in items if i.key.startswith('clone:')]
+        updating = self._packages_of(items)
+        for pkg, (cmd, what) in AFTER_UPDATE.items():
+            if pkg in updating:
+                out.append((f'after:{pkg}', f'{what} once {pkg} is updated ({" ".join(cmd)})?'))
+        return out
+
+    def _run_after_update(self, log: Log) -> bool:
+        """
+        Run the AFTER_UPDATE command of each package updated whose question was answered yes.
+
+        Args:
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every command ran and succeeded.
+        """
+        ok = True
+        for pkg, (cmd, _) in AFTER_UPDATE.items():
+            if pkg not in self._updated or not self.answers.get(f'after:{pkg}'):
+                continue
+            # pip puts the command next to this Python's scripts, which a GUI's PATH may lack
+            dirs = [sysconfig.get_path('scripts'), sysconfig.get_path('scripts', f'{os.name}_user')]
+            exe = shutil.which(cmd[0]) or shutil.which(cmd[0], path=os.pathsep.join(d for d in dirs if d))
+            if not exe:
+                log(f"Couldn't find {cmd[0]}: run {' '.join(cmd)} yourself.")
+                ok = False
+                continue
+            ok &= run_command([exe, *cmd[1:]], log)
+        return ok
 
     def _check_tag(self) -> CheckResult:
         """
@@ -664,6 +738,7 @@ class PythonPackagesUpdater(Updater):
         Returns:
             True if every package installed.
         """
+        self._updated = set()
         packages = [i.name for i in items if i.group == GROUP_PACKAGES]
         if not packages:
             return True
@@ -674,7 +749,10 @@ class PythonPackagesUpdater(Updater):
                            log, env=pip_env()):
             return False
         # Add any dependency the tagged code needs; the packages themselves are now satisfied
-        return run_command([sys.executable, '-m', 'pip', 'install', *packages], log, env=pip_env())
+        if not run_command([sys.executable, '-m', 'pip', 'install', *packages], log, env=pip_env()):
+            return False
+        self._updated = {normalize(p) for p in packages}
+        return self._run_after_update(log)
 
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
         """
@@ -694,6 +772,7 @@ class PythonPackagesUpdater(Updater):
         if self.tag:
             return self._apply_tag(items, log)
         ok = True
+        self._updated = set()
         # Editable installs (key repo:...) are pulled below, never installed from PyPI
         packages = [i.name for i in items
                     if i.group in (GROUP_PACKAGES, GROUP_AVAILABLE_PIP) and not i.key.startswith('repo:')]
@@ -703,7 +782,11 @@ class PythonPackagesUpdater(Updater):
                               log, env=pip_env())
         if packages:
             # One resolver run, so the packages' pins on each other are satisfied together
-            ok &= run_command([sys.executable, '-m', 'pip', 'install', '--upgrade', *packages], log, env=pip_env())
+            installed = run_command([sys.executable, '-m', 'pip', 'install', '--upgrade', *packages], log,
+                                    env=pip_env())
+            ok &= installed
+            if installed and ok:
+                self._updated |= {normalize(p) for p in packages}
 
         for item in items:
             if item.key.startswith('repo:'):
@@ -726,7 +809,10 @@ class PythonPackagesUpdater(Updater):
                 source = self._editable_sources.get(path)
                 if pulled and source:
                     # Rebuild, so compiled code and the installed version match the pull
-                    ok &= run_command([sys.executable, '-m', 'pip', 'install', '-e', source], log, env=pip_env())
+                    rebuilt = run_command([sys.executable, '-m', 'pip', 'install', '-e', source], log, env=pip_env())
+                    ok &= rebuilt
+                    if rebuilt:
+                        self._updated.add(normalize(self._editable_packages[path]))
             elif item.key.startswith('clone:'):
                 os.makedirs(self.repos_dir, exist_ok=True)
                 dest = os.path.join(self.repos_dir, item.name)
@@ -737,7 +823,7 @@ class PythonPackagesUpdater(Updater):
                         ok &= run_command([sys.executable, '-m', 'pip', 'install', '-e', dest], log, env=pip_env())
                     else:
                         log(f'{item.name} has no pyproject.toml or setup.py, so it was not pip installed.')
-        return ok
+        return self._run_after_update(log) and ok
 
 
 def main() -> int:
