@@ -166,3 +166,121 @@ def test_install_asks_the_updater_questions() -> None:
     ask.assert_not_called()
     assert updater.seen == {'a': True, 'b': True}
 
+
+
+def checklist_items() -> list[UpdateItem]:
+    """
+    Three pending items.
+
+    Returns:
+        The items, keyed a, b and c.
+    """
+    return [UpdateItem(key=k, name=f'package-{k}', status=STATUS_UPDATE, action='Install') for k in 'abc']
+
+
+def test_checklist_keys() -> None:
+    """
+    Every item starts checked; space toggles the cursor's item, the arrows wrap around, a checks or
+    unchecks all, enter confirms and q or Esc cancels.
+
+    Returns:
+        None.
+    """
+    checklist = base.Checklist(checklist_items())
+    assert [i.key for i in checklist.chosen()] == ['a', 'b', 'c']
+    assert checklist.key(' ') is None
+    assert [i.key for i in checklist.chosen()] == ['b', 'c']
+    checklist.key('\x1b[B')
+    checklist.key('j')
+    checklist.key(' ')
+    assert [i.key for i in checklist.chosen()] == ['b']
+    checklist.key('\x1b[B')                     # Wraps to the first item
+    assert checklist.cursor == 0
+    checklist.key('\x1b[A')
+    assert checklist.cursor == 2
+    checklist.key('a')
+    assert len(checklist.chosen()) == 3          # Not all were checked: check them all
+    checklist.key('a')
+    assert checklist.chosen() == []
+    assert checklist.key('\r') == 'done' and checklist.key('\n') == 'done'
+    assert checklist.key('q') == 'cancel' and checklist.key('\x1b') == 'cancel'
+    assert checklist.key('z') is None
+
+
+def test_checklist_lines_fit_the_terminal() -> None:
+    """
+    Each item is one line with its checkbox, cut to the terminal's width.
+
+    Returns:
+        None.
+    """
+    items = checklist_items()
+    items[1].detail = 'x' * 200
+    checklist = base.Checklist(items)
+    checklist.key(' ')
+    lines = checklist.lines(60)
+    assert lines[0].startswith('> [ ] ') and 'package-a' in lines[0]
+    assert lines[1].startswith('  [x] ') and len(lines[1]) <= 59 and lines[1].endswith('…')
+
+
+@pytest.mark.parametrize('chosen, code, applied', [
+    (['b'], 0, ['b']),
+    ([], 1, None),          # Nothing left checked
+    (None, 1, None),        # Cancelled
+])
+def test_install_uses_the_checklist_on_a_terminal(chosen: list[str] | None, code: int,
+                                                  applied: list[str] | None) -> None:
+    """
+    On a terminal, the items checked are installed, without a separate confirmation.
+
+    Args:
+        chosen: Keys of the items checked, or None if cancelled.
+        code: The expected exit status.
+        applied: Keys of the items applied, or None if apply isn't called.
+
+    Returns:
+        None.
+    """
+    class Recording(Updater):
+        title = 'Recording'
+
+        def apply(self, items: list[UpdateItem], log) -> bool:
+            self.applied = [i.key for i in items]
+            return True
+
+    items = checklist_items()
+    updater = Recording()
+    updater.applied = None
+    picked = None if chosen is None else [i for i in items if i.key in chosen]
+    with mock.patch.object(base, 'can_choose', return_value=True), \
+            mock.patch.object(base, 'choose', return_value=picked), \
+            mock.patch.object(base, 'confirm') as ask:
+        assert base.install(updater, items, assume_yes=False) == code
+    ask.assert_not_called()
+    assert updater.applied == applied
+
+
+def test_install_without_a_terminal_or_with_yes_skips_the_checklist() -> None:
+    """
+    --yes installs everything, and without a terminal the plan is confirmed as a whole.
+
+    Returns:
+        None.
+    """
+    class Recording(Updater):
+        title = 'Recording'
+
+        def apply(self, items: list[UpdateItem], log) -> bool:
+            self.applied = [i.key for i in items]
+            return True
+
+    updater = Recording()
+    with mock.patch.object(base, 'can_choose', return_value=True), mock.patch.object(base, 'choose') as pick:
+        assert base.install(updater, checklist_items(), assume_yes=True) == 0
+    pick.assert_not_called()
+    assert updater.applied == ['a', 'b', 'c']
+
+    with mock.patch.object(base, 'can_choose', return_value=False), \
+            mock.patch.object(base, 'choose') as pick, mock.patch.object(base, 'confirm', return_value=True):
+        assert base.install(updater, checklist_items(), assume_yes=False) == 0
+    pick.assert_not_called()

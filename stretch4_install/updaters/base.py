@@ -7,7 +7,8 @@ on that, so each tool supports the same modes:
 
     --check          List available updates and problems, change nothing
     --check --json   The same as JSON, for stretch_system_check
-    --auto_install   List what will be installed and ask before installing (the default)
+    --auto_install   List what will be installed as a checklist, every item checked, and
+                     install the items left checked (the default)
     --yes            Install without asking, answering yes to every question
     --tag TAG        Check or install release TAG instead of the latest versions
 """
@@ -17,6 +18,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -370,6 +373,150 @@ def confirm(question: str) -> bool:
         return False
 
 
+_ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
+
+# Keys of the checklist, as read from a terminal in cbreak mode
+KEY_UP = ('\x1b[A', 'k')
+KEY_DOWN = ('\x1b[B', 'j')
+KEY_TOGGLE = (' ',)
+KEY_ALL = ('a',)
+KEY_DONE = ('\r', '\n')
+KEY_CANCEL = ('q', '\x1b')
+
+
+class Checklist:
+    """
+    The state of the install checklist: which items are checked and which has the cursor.
+
+    Kept apart from the terminal so its keys can be tested.
+    """
+
+    def __init__(self, items: list[UpdateItem]) -> None:
+        """
+        Start with every item checked and the cursor on the first.
+
+        Args:
+            items: The items to choose from.
+
+        Returns:
+            None.
+        """
+        self.items = items
+        self.checked = [True] * len(items)
+        self.cursor = 0
+
+    def key(self, key: str) -> str | None:
+        """
+        Handle one key press.
+
+        Args:
+            key: The key, as KEY_* spell them.
+
+        Returns:
+            'done' when the choice is confirmed, 'cancel' when abandoned, else None.
+        """
+        if key in KEY_UP:
+            self.cursor = (self.cursor - 1) % len(self.items)
+        elif key in KEY_DOWN:
+            self.cursor = (self.cursor + 1) % len(self.items)
+        elif key in KEY_TOGGLE:
+            self.checked[self.cursor] = not self.checked[self.cursor]
+        elif key in KEY_ALL:
+            # Check every item, or uncheck them all when they already are
+            self.checked = [not all(self.checked)] * len(self.items)
+        elif key in KEY_DONE:
+            return 'done'
+        elif key in KEY_CANCEL:
+            return 'cancel'
+        return None
+
+    def chosen(self) -> list[UpdateItem]:
+        """
+        The items checked.
+
+        Returns:
+            The checked items, in order.
+        """
+        return [i for i, c in zip(self.items, self.checked) if c]
+
+    def lines(self, width: int) -> list[str]:
+        """
+        Render the checklist, one line per item, cut to fit the terminal.
+
+        Args:
+            width: The terminal's width in columns.
+
+        Returns:
+            The lines, the cursor's in reverse video when stdout is a terminal.
+        """
+        out = []
+        for n, item in enumerate(self.items):
+            text = _ANSI_RE.sub('', format_item(item)).strip()
+            line = f'{">" if n == self.cursor else " "} [{"x" if self.checked[n] else " "}] {text}'
+            if len(line) > width - 1:
+                line = line[:max(width - 2, 1)] + '…'
+            if n == self.cursor and sys.stdout.isatty():
+                line = f'\033[7m{line}\033[0m'
+            out.append(line)
+        return out
+
+
+def choose(items: list[UpdateItem]) -> list[UpdateItem] | None:
+    """
+    Let the user pick the items to install from a checklist on the terminal.
+
+    Every item starts checked. Up/down (or k/j) move, space checks or unchecks, a
+    checks or unchecks all, enter installs the checked items, and q or Esc cancels.
+
+    Args:
+        items: The items to choose from.
+
+    Returns:
+        The items checked, or None if cancelled.
+    """
+    import termios
+    import tty
+
+    checklist = Checklist(items)
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    print(_color('  ↑/↓ move · space checks or unchecks · a: all · enter installs the checked items · q cancels',
+                 'grey'))
+    drawn = 0
+    try:
+        tty.setcbreak(fd)
+        sys.stdout.write('\033[?25l')    # Hide the cursor
+        while True:
+            lines = checklist.lines(shutil.get_terminal_size().columns)
+            if drawn:
+                sys.stdout.write(f'\033[{drawn}A')
+            sys.stdout.write(''.join(f'\r\033[K{line}\n' for line in lines))
+            sys.stdout.flush()
+            drawn = len(lines)
+            action = checklist.key(os.read(fd, 8).decode(errors='ignore'))
+            if action == 'done':
+                return checklist.chosen()
+            if action == 'cancel':
+                return None
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        sys.stdout.write('\033[?25h')
+        sys.stdout.flush()
+
+
+def can_choose() -> bool:
+    """
+    Whether the checklist can run: stdin and stdout are a terminal that supports it.
+
+    Returns:
+        True on a POSIX terminal.
+    """
+    from importlib.util import find_spec
+    if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get('TERM', '') == 'dumb':
+        return False
+    return find_spec('termios') is not None and find_spec('tty') is not None
+
+
 # ==============================================================================
 # Command line
 # ==============================================================================
@@ -392,7 +539,8 @@ def build_parser(updater: Updater) -> argparse.ArgumentParser:
                       help='Show available updates and problems, change nothing. Exit status: 0 up to date, '
                            f'{EXIT_UPDATES} updates available, {EXIT_FAILED} problem found or check incomplete')
     mode.add_argument('--auto_install', action='store_true',
-                      help='Show what will be installed, ask to confirm, then install it')
+                      help='Show what will be installed as a checklist, every item checked: space unchecks '
+                           'what you don\'t want, enter installs the rest')
     parser.add_argument('-y', '--yes', action='store_true',
                         help='Install without asking, answering yes to every question (implies --auto_install)')
     parser.add_argument('--json', action='store_true', help='With --check, print the result as JSON')
@@ -424,28 +572,42 @@ def select_items(result: CheckResult, only: list[str] | None) -> list[UpdateItem
 
 def install(updater: Updater, items: list[UpdateItem], assume_yes: bool) -> int:
     """
-    Show the install plan, confirm it, and install.
+    Show the install plan, let the user choose from it, and install.
+
+    On a terminal the plan is a checklist with every item checked (see choose()); without
+    one, it is listed and confirmed as a whole.
 
     Args:
         updater: The updater to install with.
         items: The items to install.
-        assume_yes: Skip the confirmation prompt.
+        assume_yes: Install every item without asking.
 
     Returns:
         Process exit status: 0 on success or when there is nothing to install,
-        1 if declined or any install failed.
+        1 if declined, nothing was chosen, or any install failed.
     """
     if not items:
         print(_color(f'\nNothing to install for {updater.title.lower()}.', 'green', bold=True))
         return 0
-    print(_color('\nWill install:', bold=True))
-    for item in items:
-        print(format_item(item))
-    for note in updater.install_notes(items):
-        print(_color(f'  ! {note}', 'yellow'))
-    if not assume_yes and not confirm('\nProceed?'):
-        print('Nothing installed.')
-        return 1
+    notes = updater.install_notes(items)
+    if not assume_yes and can_choose():
+        print(_color('\nChoose what to install:', bold=True))
+        for note in notes:
+            print(_color(f'  ! {note}', 'yellow'))
+        chosen = choose(items)
+        if not chosen:
+            print('Nothing installed.')
+            return 1
+        items = chosen
+    else:
+        print(_color('\nWill install:', bold=True))
+        for item in items:
+            print(format_item(item))
+        for note in notes:
+            print(_color(f'  ! {note}', 'yellow'))
+        if not assume_yes and not confirm('\nProceed?'):
+            print('Nothing installed.')
+            return 1
     updater.answers = {key: assume_yes or confirm(question) for key, question in updater.questions(items)}
     ok = updater.apply(items, print)
     if ok:
