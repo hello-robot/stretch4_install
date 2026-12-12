@@ -133,6 +133,43 @@ def repo_status(repo: str) -> dict:
     return out
 
 
+def default_branch(repo: str, remote: str = 'origin') -> str:
+    """
+    The default branch of a repo's remote, as the remote reports it now.
+
+    Args:
+        repo: Path of the repo.
+        remote: The remote to ask.
+
+    Returns:
+        The branch name, or '' if the remote couldn't be asked or has no default.
+    """
+    ok, out = git(repo, 'ls-remote', '--symref', remote, 'HEAD')
+    if not ok:
+        return ''
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] == 'ref:' and parts[2] == 'HEAD' and parts[1].startswith('refs/heads/'):
+            return parts[1][len('refs/heads/'):]
+    return ''
+
+
+def default_branches(repos: list[str]) -> list[str]:
+    """
+    Get the default branch of several repos' origin concurrently.
+
+    Args:
+        repos: Paths of the repos.
+
+    Returns:
+        One default_branch() per repo, in the same order.
+    """
+    if not repos:
+        return []
+    with ThreadPoolExecutor(max_workers=min(8, len(repos))) as pool:
+        return list(pool.map(default_branch, repos))
+
+
 def repos_in(directory: str) -> list[str]:
     """
     List the git repos directly inside a directory.

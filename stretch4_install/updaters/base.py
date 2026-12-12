@@ -8,7 +8,7 @@ on that, so each tool supports the same modes:
     --check          List available updates and problems, change nothing
     --check --json   The same as JSON, for stretch_system_check
     --auto_install   List what will be installed and ask before installing (the default)
-    --yes            Install without asking
+    --yes            Install without asking, answering yes to every question
     --tag TAG        Check or install release TAG instead of the latest versions
 """
 
@@ -147,11 +147,14 @@ class Updater:
         Attributes:
             tag: The release tag to check or install (stretch_update --tag), or None for
                 the latest versions. Set by run_cli() before check() is called.
+            answers: The answer to each of questions(), by key, set before apply() is
+                called. A question without an answer was answered no.
 
         Returns:
             None.
         """
         self.tag: str | None = None
+        self.answers: dict[str, bool] = {}
 
     def check(self) -> CheckResult:
         """
@@ -184,6 +187,19 @@ class Updater:
 
         Returns:
             Lines to show before the confirmation prompt; empty for none.
+        """
+        return []
+
+    def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+        """
+        Yes/no choices to ask once the install is confirmed, e.g. whether to pip install a clone.
+
+        Args:
+            items: The items about to be installed.
+
+        Returns:
+            (key, question) pairs. The answers go in self.answers before apply() is called;
+            --yes answers yes to all.
         """
         return []
 
@@ -378,7 +394,7 @@ def build_parser(updater: Updater) -> argparse.ArgumentParser:
     mode.add_argument('--auto_install', action='store_true',
                       help='Show what will be installed, ask to confirm, then install it')
     parser.add_argument('-y', '--yes', action='store_true',
-                        help='Install without asking (implies --auto_install)')
+                        help='Install without asking, answering yes to every question (implies --auto_install)')
     parser.add_argument('--json', action='store_true', help='With --check, print the result as JSON')
     parser.add_argument('--only', nargs='+', metavar='KEY',
                         help='Install only these items (keys as listed by --check --json), '
@@ -430,6 +446,7 @@ def install(updater: Updater, items: list[UpdateItem], assume_yes: bool) -> int:
     if not assume_yes and not confirm('\nProceed?'):
         print('Nothing installed.')
         return 1
+    updater.answers = {key: assume_yes or confirm(question) for key, question in updater.questions(items)}
     ok = updater.apply(items, print)
     if ok:
         print(_color(f'\n{updater.title}: installed.', 'green', bold=True))

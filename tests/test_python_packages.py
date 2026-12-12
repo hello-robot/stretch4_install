@@ -26,6 +26,7 @@ from stretch4_install.updaters.python_packages import (
     PythonPackagesUpdater,
     is_newer,
     normalize,
+    tilde,
 )
 
 BODY = 'hello-robot-stretch4-body'
@@ -65,7 +66,8 @@ def test_normalize() -> None:
 
 
 def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | None = None,
-              revisions: dict[str, tuple[str, str]] | None = None, install_clone: Path | None = None):
+              revisions: dict[str, tuple[str, str]] | None = None, install_clone: Path | None = None,
+              defaults: dict[str, str] | None = None):
     """
     Run a check with an editable urdf, an outdated body, and two Stretch 4 repos on GitHub.
 
@@ -75,6 +77,7 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
         repos: The repo statuses gitutil.statuses returns.
         revisions: Packages installed from git, as installed_git_revisions() returns them.
         install_clone: The stretch4_install clone, or None for one that doesn't exist.
+        defaults: Default branch of each repo path; others have none known.
 
     Returns:
         A tuple of the updater and its check result.
@@ -95,7 +98,9 @@ def run_check(tmp_path: Path, pypi: dict[str, str | None], repos: list[dict] | N
             mock.patch.object(python_packages, 'installed_git_revisions', return_value=revisions or {}), \
             mock.patch.object(python_packages, 'github_repos', return_value=github), \
             mock.patch.object(python_packages, 'pypi_info', side_effect=info), \
-            mock.patch.object(gitutil, 'statuses', return_value=repos or []) as statuses:
+            mock.patch.object(gitutil, 'statuses', return_value=repos or []) as statuses, \
+            mock.patch.object(gitutil, 'default_branches',
+                              side_effect=lambda paths: [(defaults or {}).get(p, '') for p in paths]):
         result = updater.check()
     updater.checked_repo_paths = statuses.call_args.args[0]
     return updater, result
@@ -147,7 +152,8 @@ def test_check_without_pypi_is_incomplete(tmp_path: Path) -> None:
 
 def test_check_repos(tmp_path: Path) -> None:
     """
-    Repos behind their remote get a git pull; the editable install's repo is labelled.
+    An editable install's row reports its clone and pulls it when behind; the clone isn't listed
+    again under the repos, while other repos are.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -157,11 +163,128 @@ def test_check_repos(tmp_path: Path) -> None:
     """
     repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc1234',
             'dirty': True, 'status': gitutil.GIT_BEHIND, 'detail': '2 commit(s) behind origin/main', 'behind': 2}
+    other = dict(repo, name='stretch4_docs', path=str(tmp_path / 'stretch4_docs'), status=gitutil.GIT_OK,
+                 detail='', dirty=False)
     (tmp_path / 'stretch4_urdf').mkdir()
-    _, result = run_check(tmp_path, {BODY: '2026.1.1'}, repos=[repo])
-    item = next(i for i in result.items if i.group == GROUP_REPOS)
-    assert (item.key, item.status, item.action) == ('repo:stretch4_urdf', STATUS_UPDATE, 'Git Pull')
-    assert f'installed as {URDF}' in item.detail and 'uncommitted changes' in item.detail
+    _, result = run_check(tmp_path, {BODY: '2026.1.1'}, repos=[repo, other])
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.key, urdf.group, urdf.status, urdf.action) == \
+        ('repo:stretch4_urdf', GROUP_PACKAGES, STATUS_UPDATE, 'Git Pull')
+    assert urdf.installed == '2026.1.1 (main)'
+    assert 'editable install from' in urdf.detail and '2 commit(s) behind' in urdf.detail
+    assert 'uncommitted changes' in urdf.detail
+    repos = [(i.key, i.status) for i in result.items if i.group == GROUP_REPOS]
+    assert repos == [('repo:stretch4_docs', STATUS_OK)]
+
+
+@pytest.mark.parametrize('dirty', [False, True])
+def test_clone_off_the_default_branch(tmp_path: Path, dirty: bool) -> None:
+    """
+    A clone on another branch than its remote's default is switched to it without asking; with
+    uncommitted changes it is a problem, and left as it is.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        dirty: Whether the clone has uncommitted changes.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_docs')
+    (tmp_path / 'stretch4_docs' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_docs', 'path': path, 'branch': 'feature/x', 'sha': 'abc1234',
+            'dirty': dirty, 'status': gitutil.GIT_NO_UPSTREAM, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.key == 'repo:stretch4_docs')
+    assert 'on feature/x, not the default branch main' in item.detail
+    if dirty:
+        assert (item.status, item.action) == (STATUS_ERROR, '')
+        assert 'uncommitted changes' in item.detail and 'stash' in item.detail
+        assert result.exit_code() == EXIT_FAILED
+        return
+    assert (item.status, item.action, item.available) == (STATUS_UPDATE, 'Switch', 'main')
+    assert item in result.pending() and updater.questions([item]) == []
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert updater.apply([item], print)
+    assert [c.args[0] for c in run.call_args_list] == [
+        ['git', 'fetch', 'origin'], ['git', 'checkout', 'main'], ['git', 'pull', '--ff-only']]
+    assert all(c.kwargs['cwd'] == path for c in run.call_args_list)
+
+
+def test_switching_an_editable_clone_reinstalls_it(tmp_path: Path) -> None:
+    """
+    An editable install's clone switched to its default branch is reinstalled; a failed checkout stops there.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_urdf')
+    (tmp_path / 'stretch4_urdf' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_urdf', 'path': path, 'branch': 'dev', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.name == URDF)
+    assert (item.key, item.action) == ('repo:stretch4_urdf', 'Switch')
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert updater.apply([item], print)
+    assert [c.args[0] for c in run.call_args_list][-1] == [sys.executable, '-m', 'pip', 'install', '-e', path]
+
+    with mock.patch.object(python_packages, 'run_command', side_effect=lambda cmd, *a, **k: cmd[1] != 'checkout') \
+            as run, mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert not updater.apply([item], print)
+    assert [c.args[0][1] for c in run.call_args_list] == ['fetch', 'checkout']
+
+
+def test_changes_made_after_the_check_stop_the_switch(tmp_path: Path) -> None:
+    """
+    A clone that gained uncommitted changes since the check fails to update, and isn't touched.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    path = str(tmp_path / 'stretch4_docs')
+    (tmp_path / 'stretch4_docs' / '.git').mkdir(parents=True)
+    repo = {'name': 'stretch4_docs', 'path': path, 'branch': 'feature/x', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {}, repos=[repo], defaults={path: 'main'})
+    item = next(i for i in result.items if i.key == 'repo:stretch4_docs')
+    lines = []
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, ' M README.md')):
+        assert not updater.apply([item], lines.append)
+    run.assert_not_called()
+    assert any('uncommitted changes' in line for line in lines)
+
+
+def test_editable_install_rows(tmp_path: Path) -> None:
+    """
+    An editable install whose clone is current is up to date; one outside a git checkout says it isn't updated.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repo = {'name': 'stretch4_urdf', 'path': str(tmp_path / 'stretch4_urdf'), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_OK, 'detail': '', 'behind': 0}
+    (tmp_path / 'stretch4_urdf').mkdir()
+    _, result = run_check(tmp_path, {}, repos=[repo])
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.status, urdf.action) == (STATUS_OK, '')
+
+    _, result = run_check(tmp_path, {})
+    urdf = next(i for i in result.items if i.name == URDF)
+    assert (urdf.key, urdf.status) == (URDF, STATUS_INFO)
+    assert 'not a git checkout' in urdf.detail
 
 
 def test_check_pulls_the_install_clone(tmp_path: Path) -> None:
@@ -211,6 +334,7 @@ def test_install_clone_in_repos_is_checked_once(tmp_path: Path) -> None:
 def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
     """
     Packages install in a single pip run (so their pins resolve together), then repos are pulled and cloned.
+    The editable install of a pulled repo is reinstalled from it; a clone isn't pip installed unless asked.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -231,8 +355,84 @@ def test_apply_uses_one_pip_call_then_git(tmp_path: Path) -> None:
     assert sorted(calls[0][5:]) == sorted([BODY, EXTRA])
     assert calls[1] == ['git', 'pull', '--ff-only']
     assert run.call_args_list[1].kwargs['cwd'] == str(tmp_path / 'stretch4_urdf')
-    assert calls[2] == ['git', 'clone', 'https://example.com/extra.git', str(tmp_path / 'stretch4_extra')]
+    assert calls[2] == [sys.executable, '-m', 'pip', 'install', '-e', str(tmp_path / 'stretch4_urdf')]
+    assert calls[3] == ['git', 'clone', 'https://example.com/extra.git', str(tmp_path / 'stretch4_extra')]
+    assert len(calls) == 4
     assert run.call_args_list[0].kwargs['env']['PIP_BREAK_SYSTEM_PACKAGES'] == '1'
+
+
+def test_editable_clone_outside_repos_is_pulled(tmp_path: Path) -> None:
+    """
+    The clone an editable install runs from is checked even outside ~/repos, and found from a
+    source folder below its top folder.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    repos_dir, clone = tmp_path / 'repos', tmp_path / 'src' / 'stretch4_urdf'
+    repos_dir.mkdir()
+    (clone / '.git').mkdir(parents=True)
+    (clone / 'python').mkdir()
+    repo = {'name': 'stretch4_urdf', 'path': str(clone), 'branch': 'main', 'sha': 'abc1234',
+            'dirty': False, 'status': gitutil.GIT_BEHIND, 'detail': '1 commit(s) behind origin/main', 'behind': 1}
+    installed = {URDF: (URDF, '2026.1.1', str(clone / 'python'))}
+    updater = PythonPackagesUpdater(repos_dir=str(repos_dir), install_clone=str(tmp_path / 'none'))
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value=None), \
+            mock.patch.object(gitutil, 'git', return_value=(True, str(clone))), \
+            mock.patch.object(gitutil, 'statuses', return_value=[repo]) as statuses:
+        result = updater.check()
+    assert statuses.call_args.args[0] == [str(clone)]
+    item = next(i for i in result.items if i.name == URDF)
+    assert (item.key, item.status, item.action) == (f'repo:{tilde(str(clone))}', STATUS_UPDATE, 'Git Pull')
+    assert not any(i.group == GROUP_REPOS for i in result.items)
+
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([item], print)
+    calls = [c.args[0] for c in run.call_args_list]
+    assert calls == [['git', 'pull', '--ff-only'],
+                     [sys.executable, '-m', 'pip', 'install', '-e', str(clone / 'python')]]
+
+
+@pytest.mark.parametrize('answer, has_package, pip_installed', [
+    (True, True, True),
+    (False, True, False),
+    (True, False, False),
+])
+def test_clone_asks_to_pip_install(tmp_path: Path, answer: bool, has_package: bool, pip_installed: bool) -> None:
+    """
+    Cloning asks whether to pip install the clone, and does so only when told to and it has a package.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        answer: The answer to the question.
+        has_package: Whether the clone has a pyproject.toml.
+        pip_installed: Whether pip should run.
+
+    Returns:
+        None.
+    """
+    updater, result = run_check(tmp_path, {})
+    item = next(i for i in result.items if i.key == 'clone:stretch4_extra')
+    assert updater.questions([item]) == [('pip:clone:stretch4_extra', mock.ANY)]
+    updater.answers = {'pip:clone:stretch4_extra': answer}
+    dest = tmp_path / 'stretch4_extra'
+
+    def fake_run(cmd: list[str], log, **kw) -> bool:
+        if cmd[:2] == ['git', 'clone']:
+            dest.mkdir()
+            if has_package:
+                (dest / 'pyproject.toml').write_text('')
+        return True
+    with mock.patch.object(python_packages, 'run_command', side_effect=fake_run) as run:
+        assert updater.apply([item], print)
+    pip = [sys.executable, '-m', 'pip', 'install', '-e', str(dest)]
+    assert (pip in [c.args[0] for c in run.call_args_list]) == pip_installed
 
 
 def test_apply_reports_failure(tmp_path: Path) -> None:
@@ -326,7 +526,7 @@ def test_tag_check_classifies_core_packages(tmp_path: Path) -> None:
     assert items[INSTALL].status == STATUS_OK
     assert items[TRAY].status == STATUS_ERROR and 'no tag' in items[TRAY].detail
     assert items[KINEMATICS].status == STATUS_ERROR
-    assert items['hello-robot-stretch4-flying-gripper'].status == STATUS_MISSING
+    assert items['hello-robot-stretch4-pyhesai-wrapper'].status == STATUS_MISSING
     assert not result.complete
 
 

@@ -190,3 +190,22 @@ def test_repos_in_lists_only_git_checkouts(repos: dict[str, Path], tmp_path: Pat
     assert gitutil.repos_in(str(checkouts)) == [str(repos['local'])]
     assert gitutil.repos_in(str(tmp_path / 'nope')) == []
     assert gitutil.repo_status(str(checkouts / 'plain'))['status'] == gitutil.GIT_NOT_A_REPO
+
+
+def test_default_branch(repos: dict[str, Path], tmp_path: Path) -> None:
+    """
+    The default branch comes from the remote as it is now, whatever branch the clone is on.
+
+    Args:
+        repos: The repos fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    run_git(repos['local'], 'checkout', '-b', 'feature')
+    assert gitutil.default_branch(str(repos['local'])) == 'main'
+    run_git(repos['other'], 'push', 'origin', 'HEAD:dev')
+    run_git(repos['remote'], 'symbolic-ref', 'HEAD', 'refs/heads/dev')
+    assert gitutil.default_branches([str(repos['local'])]) == ['dev']
+    assert gitutil.default_branch(str(tmp_path)) == ''
