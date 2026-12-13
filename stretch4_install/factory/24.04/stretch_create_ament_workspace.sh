@@ -99,6 +99,7 @@ cd $AMENT_WSDIR/
 # The rosdep flags below have been chosen very carefully. Please review the docs before changing them.
 # https://docs.ros.org/en/independent/api/rosdep/html/commands.html
 rosdep install --rosdistro=jazzy -iy --from-paths src &>> $REDIRECT_LOGFILE
+pip3 install -U "transforms3d>=0.4.2" &>> $REDIRECT_LOGFILE
 
 echo "Install web interface dependencies..."
 cd $AMENT_WSDIR/src/stretch4_web_teleop
