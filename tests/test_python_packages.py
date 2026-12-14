@@ -24,6 +24,7 @@ from stretch4_install.updaters.python_packages import (
     GROUP_PACKAGES,
     GROUP_REPOS,
     PythonPackagesUpdater,
+    clone_package_name,
     is_newer,
     normalize,
     tilde,
@@ -214,6 +215,73 @@ def test_clone_off_the_default_branch(tmp_path: Path, dirty: bool) -> None:
     assert [c.args[0] for c in run.call_args_list] == [
         ['git', 'fetch', 'origin'], ['git', 'checkout', 'main'], ['git', 'pull', '--ff-only']]
     assert all(c.kwargs['cwd'] == path for c in run.call_args_list)
+
+
+KINEMATICS = 'hello-robot-stretch4-kinematics'
+
+
+@pytest.mark.parametrize('branch, dirty, status, git_cmds', [
+    ('main', False, gitutil.GIT_OK, []),
+    ('main', False, gitutil.GIT_BEHIND, [['git', 'pull', '--ff-only']]),
+    ('feature/x', False, gitutil.GIT_OK,
+     [['git', 'fetch', 'origin'], ['git', 'checkout', 'main'], ['git', 'pull', '--ff-only']]),
+    ('feature/x', True, gitutil.GIT_OK, []),
+])
+def test_missing_required_package_is_installed_from_its_clone(tmp_path: Path, branch: str, dirty: bool,
+                                                              status: str, git_cmds: list[list[str]]) -> None:
+    """
+    A required package that isn't installed, but whose clone is in ~/repos, is one row that
+    installs it from the clone (pip install -e), not from PyPI, after switching or pulling the
+    clone when it needs it. A clone with uncommitted changes on another branch is installed as it is.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        branch: The clone's branch.
+        dirty: Whether it has uncommitted changes.
+        status: Its git status.
+        git_cmds: The git commands expected before the pip install.
+
+    Returns:
+        None.
+    """
+    path = tmp_path / 'stretch4_kinematics'
+    (path / '.git').mkdir(parents=True)
+    (path / 'pyproject.toml').write_text(f'[project]\nname = "{KINEMATICS}"\n')
+    repo = {'name': 'stretch4_kinematics', 'path': str(path), 'branch': branch, 'sha': 'abc1234',
+            'dirty': dirty, 'status': status, 'detail': '', 'behind': 0}
+    updater, result = run_check(tmp_path, {KINEMATICS: '2026.1.1'}, repos=[repo], defaults={str(path): 'main'})
+    rows = [i for i in result.items if i.name == KINEMATICS or i.key == 'repo:stretch4_kinematics']
+    assert len(rows) == 1
+    item = rows[0]
+    assert (item.key, item.group, item.status, item.action) == \
+        ('repo:stretch4_kinematics', GROUP_PACKAGES, STATUS_MISSING, 'Install')
+    assert f'pip install -e from {tilde(str(path))}' in item.detail
+    assert item.available == ('feature/x' if dirty else 'main')
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run, \
+            mock.patch.object(gitutil, 'git', return_value=(True, '')):
+        assert updater.apply([item], print)
+    assert [c.args[0] for c in run.call_args_list] == \
+        git_cmds + [[sys.executable, '-m', 'pip', 'install', '-e', str(path)]]
+
+
+def test_clone_package_name(tmp_path: Path) -> None:
+    """
+    A clone's package name is read from pyproject.toml, else setup.py.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    (tmp_path / 'a').mkdir()
+    (tmp_path / 'a' / 'pyproject.toml').write_text('[build-system]\nrequires = []\n[project]\nname = "pkg-a"\n')
+    (tmp_path / 'b').mkdir()
+    (tmp_path / 'b' / 'setup.py').write_text("setup(name='pkg-b', version='1')\n")
+    (tmp_path / 'c').mkdir()
+    assert clone_package_name(str(tmp_path / 'a')) == 'pkg-a'
+    assert clone_package_name(str(tmp_path / 'b')) == 'pkg-b'
+    assert clone_package_name(str(tmp_path / 'c')) is None
 
 
 def test_switching_an_editable_clone_reinstalls_it(tmp_path: Path) -> None:
