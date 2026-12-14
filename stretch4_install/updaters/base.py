@@ -42,6 +42,8 @@ EXIT_FAILED = 1           # A problem was found, or the check could not complete
 EXIT_UPDATES = 10         # Updates are available and nothing is wrong
 
 Log = Callable[[str], None]
+# A yes/no question of Updater.questions(): (key, question) or (key, question, default)
+Question = tuple[str, str] | tuple[str, str, bool]
 
 _COLORS = {'red': '31', 'green': '32', 'yellow': '33', 'blue': '34', 'cyan': '36', 'grey': '90'}
 
@@ -193,7 +195,7 @@ class Updater:
         """
         return []
 
-    def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+    def questions(self, items: list[UpdateItem]) -> list[Question]:
         """
         Yes/no choices to ask once the install is confirmed, e.g. whether to pip install a clone.
 
@@ -201,8 +203,9 @@ class Updater:
             items: The items about to be installed.
 
         Returns:
-            (key, question) pairs. The answers go in self.answers before apply() is called;
-            --yes answers yes to all.
+            (key, question) pairs, or (key, question, default) to set the answer that Enter
+            gives; it is no when left out. The answers go in self.answers before apply() is
+            called; --yes answers yes to all.
         """
         return []
 
@@ -354,23 +357,39 @@ def result_to_json(updater: Updater, result: CheckResult) -> dict:
     }
 
 
-def confirm(question: str) -> bool:
+def confirm(question: str, default: bool = False) -> bool:
     """
-    Ask a yes/no question on the terminal, defaulting to no.
+    Ask a yes/no question on the terminal.
 
     Args:
-        question: The question, without the [y/N] suffix.
+        question: The question, without the [y/N] or [Y/n] suffix.
+        default: The answer an empty reply gives.
 
     Returns:
         True if the user answered yes. False when stdin is not a terminal.
     """
+    suffix = '[Y/n]' if default else '[y/N]'
     if not sys.stdin.isatty():
-        print(f'{question} [y/N] (no terminal to answer: pass --yes to install without asking)')
+        print(f'{question} {suffix} (no terminal to answer: pass --yes to install without asking)')
         return False
     try:
-        return input(f'{question} [y/N] ').strip().lower() in ('y', 'yes')
+        reply = input(f'{question} {suffix} ').strip().lower()
     except EOFError:
         return False
+    return default if not reply else reply in ('y', 'yes')
+
+
+def question_default(question: Question) -> bool:
+    """
+    The answer a question of Updater.questions() gives when the user just presses Enter.
+
+    Args:
+        question: A (key, question) or (key, question, default) tuple.
+
+    Returns:
+        Its default, or False when it has none.
+    """
+    return bool(question[2]) if len(question) > 2 else False
 
 
 _ANSI_RE = re.compile(r'\033\[[0-9;?]*[A-Za-z]')
@@ -608,7 +627,7 @@ def install(updater: Updater, items: list[UpdateItem], assume_yes: bool) -> int:
         if not assume_yes and not confirm('\nProceed?'):
             print('Nothing installed.')
             return 1
-    updater.answers = {key: assume_yes or confirm(question) for key, question in updater.questions(items)}
+    updater.answers = {q[0]: assume_yes or confirm(q[1], question_default(q)) for q in updater.questions(items)}
     ok = updater.apply(items, print)
     if ok:
         print(_color(f'\n{updater.title}: installed.', 'green', bold=True))

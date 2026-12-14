@@ -6,7 +6,8 @@ A clone behind its remote is pulled; when an editable install runs from it, the 
 is then reinstalled from it, so compiled code and metadata follow the pull. A clone that
 isn't on its remote's default branch is switched to it, unless it has uncommitted
 changes: then it is reported as a problem and left as it is. Cloning a
-repo asks whether to pip install it from the clone as well.
+repo asks whether to pip install it from the clone as well, as an editable install
+(pip install -e); the answer defaults to yes.
 
 Updating stretch4_body asks whether to restart the Stretch Body Server, and updating
 stretch4_tray whether to reset the tray to its default configuration (AFTER_UPDATE).
@@ -45,6 +46,7 @@ from stretch4_install.updaters.base import (
     STATUS_UPDATE,
     CheckResult,
     Log,
+    Question,
     UpdateItem,
     Updater,
     pip_env,
@@ -623,20 +625,21 @@ class PythonPackagesUpdater(Updater):
                 out.add(normalize(i.name))
         return out
 
-    def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+    def questions(self, items: list[UpdateItem]) -> list[Question]:
         """
-        Ask, for each repo to clone, whether to pip install it from the clone too, and for
-        each package of AFTER_UPDATE being updated, whether to run its command afterwards.
+        Ask, for each repo to clone, whether to pip install it from the clone too, as an
+        editable install (the default answer is yes), and for each package of AFTER_UPDATE
+        being updated, whether to run its command afterwards.
 
         Args:
             items: The items about to be installed.
 
         Returns:
-            (key, question) pairs; see Updater.questions().
+            (key, question, default) tuples; see Updater.questions().
         """
-        out = [(f'pip:{i.key}', f'Also pip install {i.name} from its clone (pip install -e), '
-                                'in place of any version from PyPI?')
-               for i in items if i.key.startswith('clone:')]
+        out: list[Question] = [(f'pip:{i.key}', f'Also pip install {i.name} from its clone, as an editable install '
+                                                '(pip install -e), in place of any version from PyPI?', True)
+                               for i in items if i.key.startswith('clone:')]
         updating = self._packages_of(items)
         for pkg, (cmd, what) in AFTER_UPDATE.items():
             if pkg in updating:

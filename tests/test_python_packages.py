@@ -410,7 +410,8 @@ def test_editable_clone_outside_repos_is_pulled(tmp_path: Path) -> None:
 ])
 def test_clone_asks_to_pip_install(tmp_path: Path, answer: bool, has_package: bool, pip_installed: bool) -> None:
     """
-    Cloning asks whether to pip install the clone, and does so only when told to and it has a package.
+    Cloning asks whether to pip install the clone, defaulting to yes, and does so (editable)
+    only when told to and it has a package.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -423,7 +424,7 @@ def test_clone_asks_to_pip_install(tmp_path: Path, answer: bool, has_package: bo
     """
     updater, result = run_check(tmp_path, {})
     item = next(i for i in result.items if i.key == 'clone:stretch4_extra')
-    assert updater.questions([item]) == [('pip:clone:stretch4_extra', mock.ANY)]
+    assert updater.questions([item]) == [('pip:clone:stretch4_extra', mock.ANY, True)]
     updater.answers = {'pip:clone:stretch4_extra': answer}
     dest = tmp_path / 'stretch4_extra'
 
