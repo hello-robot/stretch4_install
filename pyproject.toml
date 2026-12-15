@@ -1,7 +1,7 @@
 [project]
 name = "hello-robot-stretch4-install"
 # Versioning follows CalVer (YYYY.MM.DD) for PEP 440 compliance
-version = "2026.12.08"
+version = "2026.12.14"
 description = "Install and update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware."
 readme = "README.md"
 authors = [
