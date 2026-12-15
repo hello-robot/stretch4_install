@@ -167,6 +167,53 @@ def test_install_asks_the_updater_questions() -> None:
     assert updater.seen == {'a': True, 'b': True}
 
 
+def test_install_passes_question_defaults() -> None:
+    """
+    A question's default reaches confirm(); a question without one defaults to no.
+
+    Returns:
+        None.
+    """
+    class Asking(Updater):
+        title = 'Asking'
+
+        def questions(self, items: list[UpdateItem]) -> list[base.Question]:
+            return [('a', 'A?', True), ('b', 'B?')]
+
+        def apply(self, items: list[UpdateItem], log) -> bool:
+            return True
+
+    item = UpdateItem(key='x', name='x', status=STATUS_UPDATE, action='Install')
+    with mock.patch.object(base, 'confirm', return_value=True) as ask:
+        assert base.install(Asking(), [item], assume_yes=False) == 0
+    assert [c.args for c in ask.call_args_list][1:] == [('A?', True), ('B?', False)]
+
+
+@pytest.mark.parametrize('default, reply, expected', [
+    (False, '', False),
+    (True, '', True),
+    (True, 'n', False),
+    (False, 'y', True),
+    (True, 'yes', True),
+])
+def test_confirm_default(default: bool, reply: str, expected: bool) -> None:
+    """
+    An empty reply gives the default, shown as [Y/n] or [y/N]; y or n overrides it.
+
+    Args:
+        default: The default answer.
+        reply: What the user types.
+        expected: The answer confirm() should return.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(base.sys.stdin, 'isatty', return_value=True), \
+            mock.patch('builtins.input', return_value=reply) as ask:
+        assert base.confirm('Q?', default) == expected
+    assert ask.call_args.args[0] == ('Q? [Y/n] ' if default else 'Q? [y/N] ')
+
+
 
 def checklist_items() -> list[UpdateItem]:
     """

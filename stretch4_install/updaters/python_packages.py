@@ -5,8 +5,11 @@ stretch_update_python_packages: Stretch 4 pip packages, the git repos in ~/repos
 A clone behind its remote is pulled; when an editable install runs from it, the package
 is then reinstalled from it, so compiled code and metadata follow the pull. A clone that
 isn't on its remote's default branch is switched to it, unless it has uncommitted
-changes: then it is reported as a problem and left as it is. Cloning a
-repo asks whether to pip install it from the clone as well.
+changes: then it is reported as a problem and left as it is. A required package that
+isn't installed, but whose clone is in ~/repos, is installed from that clone (pip install
+-e) instead of from PyPI. Cloning a
+repo asks whether to pip install it from the clone as well, as an editable install
+(pip install -e); the answer defaults to yes.
 
 Updating stretch4_body asks whether to restart the Stretch Body Server, and updating
 stretch4_tray whether to reset the tray to its default configuration (AFTER_UPDATE).
@@ -45,6 +48,7 @@ from stretch4_install.updaters.base import (
     STATUS_UPDATE,
     CheckResult,
     Log,
+    Question,
     UpdateItem,
     Updater,
     pip_env,
@@ -241,6 +245,37 @@ def has_python_package(path: str) -> bool:
     return any(os.path.isfile(os.path.join(path, f)) for f in ('pyproject.toml', 'setup.py'))
 
 
+def clone_package_name(path: str) -> str | None:
+    """
+    The pip package a clone holds, from its pyproject.toml or setup.py.
+
+    Args:
+        path: The clone's top folder.
+
+    Returns:
+        The package name as written there, or None if the clone has no package or its
+        name can't be read.
+    """
+    try:
+        with open(os.path.join(path, 'pyproject.toml'), encoding='utf-8') as f:
+            text = f.read()
+        try:
+            import tomllib
+            return (tomllib.loads(text).get('project') or {}).get('name') or None
+        except ImportError:
+            # Python 3.10: the first name = "..." of the [project] table
+            m = re.search(r'^\[project\][^\[]*?^name\s*=\s*["\']([^"\']+)["\']', text, re.M | re.S)
+            return m.group(1) if m else None
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(path, 'setup.py'), encoding='utf-8') as f:
+            m = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', f.read())
+        return m.group(1) if m else None
+    except OSError:
+        return None
+
+
 def tilde(path: str) -> str:
     """
     Shorten a path in the home directory for display.
@@ -381,6 +416,9 @@ class PythonPackagesUpdater(Updater):
         self._switches: dict[str, tuple[str, str]] = {}
         # Repo path -> name of the editable install that runs from it
         self._editable_packages: dict[str, str] = {}
+        # Repo path -> whether to pull it first, for required packages not installed that
+        # are installed from their clone (pip install -e) instead of from PyPI
+        self._clone_installs: dict[str, bool] = {}
         # Normalized names of the packages the latest apply() updated
         self._updated: set[str] = set()
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
@@ -432,6 +470,7 @@ class PythonPackagesUpdater(Updater):
             result.complete = False
 
         self._repo_paths, self._editable_sources, self._switches, self._editable_packages = {}, {}, {}, {}
+        self._clone_installs = {}
         repo_by_real = {}
         for r in repos:
             r = dict(r, default_branch=defaults.get(r['path'], ''))
@@ -481,9 +520,20 @@ class PythonPackagesUpdater(Updater):
                 item.detail = 'not checked' if not pypi_reachable else 'not on PyPI'
             result.items.append(item)
 
-        for key in sorted(core - set(installed)):
+        missing = core - set(installed)
+        # Clones of required packages that aren't installed: those are installed from the clone
+        clones: dict[str, str] = {}
+        for real, r in repo_by_real.items():
+            name = clone_package_name(r['path']) if real not in claimed else None
+            if name and normalize(name) in missing:
+                clones.setdefault(normalize(name), real)
+        for key in sorted(missing):
             info = infos.get(key)
             display = next(n for n in CORE_PACKAGES if normalize(n) == key)
+            if key in clones:
+                claimed.add(clones[key])
+                result.items.append(self._clone_install_item(display, repo_by_real[clones[key]]))
+                continue
             result.items.append(UpdateItem(key=display, name=display, status=STATUS_MISSING,
                                            available=info['version'] if info else '', group=GROUP_PACKAGES,
                                            action='Install', detail='required, not installed'))
@@ -556,6 +606,38 @@ class PythonPackagesUpdater(Updater):
         parts = [item.detail, state, 'uncommitted changes' if repo['dirty'] else '']
         item.detail = '; '.join(p for p in parts if p)
 
+    def _clone_install_item(self, package: str, repo: dict) -> UpdateItem:
+        """
+        The item that installs a required package from its clone (pip install -e), in
+        place of PyPI's version, after switching and pulling the clone when it needs it.
+
+        A clone that can't be switched (uncommitted changes) or pulled (e.g. its remote is
+        unreachable) is installed as it is.
+
+        Args:
+            package: The package's display name.
+            repo: The clone's gitutil.repo_status(), with its 'default_branch'.
+
+        Returns:
+            The item, keyed repo:<name> like the clones of editable installs.
+        """
+        git = UpdateItem(key='', name='', status=STATUS_INFO)
+        self._set_git_status(git, repo)
+        pull = git.action in ('Switch', 'Git Pull')
+        path = repo['path']
+        self._editable_sources[path] = path
+        self._editable_packages[path] = package
+        self._clone_installs[path] = pull
+        current = repo['branch'] or repo['sha']
+        detail = f'required, not installed: pip install -e from {tilde(path)}'
+        if git.status == STATUS_ERROR:
+            detail += f' (on {current} with uncommitted changes, so installed from it as it is)'
+        elif pull and git.detail:
+            detail += f' ({git.detail})'
+        return UpdateItem(key=f'repo:{repo["name"]}', name=package, status=STATUS_MISSING,
+                          available=(git.available if git.action == 'Switch' else '') or current,
+                          group=GROUP_PACKAGES, action='Install', detail=detail)
+
     @staticmethod
     def _editable_repos(installed: dict[str, tuple[str, str, str | None]]) -> dict[str, tuple[str, str]]:
         """
@@ -623,20 +705,21 @@ class PythonPackagesUpdater(Updater):
                 out.add(normalize(i.name))
         return out
 
-    def questions(self, items: list[UpdateItem]) -> list[tuple[str, str]]:
+    def questions(self, items: list[UpdateItem]) -> list[Question]:
         """
-        Ask, for each repo to clone, whether to pip install it from the clone too, and for
-        each package of AFTER_UPDATE being updated, whether to run its command afterwards.
+        Ask, for each repo to clone, whether to pip install it from the clone too, as an
+        editable install (the default answer is yes), and for each package of AFTER_UPDATE
+        being updated, whether to run its command afterwards.
 
         Args:
             items: The items about to be installed.
 
         Returns:
-            (key, question) pairs; see Updater.questions().
+            (key, question, default) tuples; see Updater.questions().
         """
-        out = [(f'pip:{i.key}', f'Also pip install {i.name} from its clone (pip install -e), '
-                                'in place of any version from PyPI?')
-               for i in items if i.key.startswith('clone:')]
+        out: list[Question] = [(f'pip:{i.key}', f'Also pip install {i.name} from its clone, as an editable install '
+                                                '(pip install -e), in place of any version from PyPI?', True)
+                               for i in items if i.key.startswith('clone:')]
         updating = self._packages_of(items)
         for pkg, (cmd, what) in AFTER_UPDATE.items():
             if pkg in updating:
@@ -804,11 +887,13 @@ class PythonPackagesUpdater(Updater):
                     # git checkout makes a local branch that tracks origin's when there is none
                     pulled = run_command(['git', 'fetch', 'origin'], log, cwd=path, env=gitutil.GIT_ENV) and \
                         run_command(['git', 'checkout', default], log, cwd=path, env=gitutil.GIT_ENV)
-                pulled = pulled and run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
+                # A clone installed as it is (see _clone_install_item()) isn't pulled
+                if self._clone_installs.get(path, True):
+                    pulled = pulled and run_command(['git', 'pull', '--ff-only'], log, cwd=path, env=gitutil.GIT_ENV)
                 ok &= pulled
                 source = self._editable_sources.get(path)
                 if pulled and source:
-                    # Rebuild, so compiled code and the installed version match the pull
+                    # Rebuild or install, so compiled code and the installed version match the clone
                     rebuilt = run_command([sys.executable, '-m', 'pip', 'install', '-e', source], log, env=pip_env())
                     ok &= rebuilt
                     if rebuilt:
