@@ -71,16 +71,17 @@ This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also ta
 
 To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, clones at a release tag are switched back to their default branch, pulled and reinstalled, and ROS 2 repos at a release tag are checked out on their `.repos` branch again.
 
-To go back to where your repos were instead, e.g. a feature branch you were working on, run:
+To go back to what you had before the release instead, e.g. a feature branch you were working on and the firmware that went with it, run:
 
 ```bash
 stretch_update --undo_tag                  # add --yes to restore without asking
 ```
 
-Before `--tag` moves a repo, the branch or commit it was on is recorded in `~/.local/state/stretch4_install/before_tag.json`. `--undo_tag` checks it out again, in the ROS 2 workspace and in the clones of the Python packages, then rebuilds the workspace and reinstalls the packages from their clones (`pip install -e`). After installing several releases in a row, it goes back to before the first. `stretch_update_ros_workspace` and `stretch_update_python_packages` also take `--undo_tag` on their own; add `--check` to only see what would be restored.
+Before `--tag` moves a repo, the branch or commit it was on is recorded in `~/.local/state/stretch4_install/before_tag.json`. `--undo_tag` checks it out again, in the ROS 2 workspace and in the clones of the Python packages, then rebuilds the workspace and reinstalls the packages from their clones (`pip install -e`). The firmware version of each board is recorded the same way before it is flashed, in `firmware_before_tag.json`, and `--undo_tag` flashes the release binary of that version, then verifies the board and writes a stepper's calibration back. After installing several releases in a row, it goes back to before the first. `stretch_update_python_packages`, `stretch_update_ros_workspace` and `stretch_update_firmware` also take `--undo_tag` on their own; add `--check` to only see what would be restored.
 
 * A repo you have moved off the release since is left as it is, and one with uncommitted changes is reported as a problem until you commit or stash them.
-* Firmware, services, repos that `--tag` cloned, and packages built from GitHub because they have no clone aren't undone. Use `stretch_update --auto_install` for those.
+* A board is only flashed if it is still at the release's firmware. Firmware without a release binary (a development build) is reported as a problem, and so is firmware the installed `stretch4_body` doesn't support: undo the Python packages first. The PixArt J3 can't report its version, so it is left as it is.
+* Services, repos that `--tag` cloned, and packages built from GitHub because they have no clone aren't undone. Use `stretch_update --auto_install` for those.
 * Only releases installed by a version with `--undo_tag` are recorded, and a release from before it was added doesn't have the option once it is installed. In that case check out your branch of `~/stretch4_install` first, or run `stretch_update --auto_install`.
 
 ## Services that are installed but not running

@@ -11,7 +11,7 @@ on that, so each tool supports the same modes:
                      install the items left checked (the default)
     --yes            Install without asking, answering yes to every question
     --tag TAG        Check or install release TAG instead of the latest versions
-    --undo_tag       Return the repos --tag moved to where they were (tools with repos only)
+    --undo_tag       Return the repos and firmware --tag changed to what they were before
 """
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ class Updater:
     command = ''         # Console script, e.g. 'stretch_update_python_packages'
     title = ''           # Heading shown to the user, e.g. 'Python Packages'
     description = ''     # One-line --help description
-    can_undo_tag = False  # Whether --undo_tag is offered: --tag moves repos, recorded with tag_undo
+    can_undo_tag = False  # Whether --undo_tag is offered: what --tag changes is recorded with tag_undo
 
     def __init__(self) -> None:
         """
@@ -575,8 +575,9 @@ def build_parser(updater: Updater) -> argparse.ArgumentParser:
                              'instead of the latest versions')
     if updater.can_undo_tag:
         parser.add_argument('--undo_tag', action='store_true',
-                            help='Return each repo that --tag moved to a release to the branch or commit it was on '
-                                 'before. With --check, only show what would be restored')
+                            help='Return what --tag changed to what it was before: the branch or commit of each '
+                                 'repo, the firmware version of each board. With --check, only show what would be '
+                                 'restored')
     return parser
 
 

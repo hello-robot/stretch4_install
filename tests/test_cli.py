@@ -386,8 +386,8 @@ def test_stretch_update_list_tags(capsys: pytest.CaptureFixture) -> None:
 @pytest.mark.parametrize('yes', [[], ['--yes']])
 def test_stretch_update_undo_tag(yes: list[str]) -> None:
     """
-    stretch_update --undo_tag runs only the tools that move repos, the Python packages last since
-    they can move stretch4_install itself.
+    stretch_update --undo_tag runs the tools that can undo, the firmware after the Python packages
+    since it may need the stretch4_body from before the release.
 
     Args:
         yes: --yes, or nothing.
@@ -398,13 +398,14 @@ def test_stretch_update_undo_tag(yes: list[str]) -> None:
     with mock.patch.object(sys, 'argv', ['stretch_update', '--undo_tag', *yes]), \
             mock.patch.object(cli, '_run_each', return_value=(0, [])) as run_each:
         assert cli.stretch_update() == 0
-    assert run_each.call_args.args == (['stretch_update_ros_workspace', 'stretch_update_python_packages'],
+    assert run_each.call_args.args == (['stretch_update_python_packages', 'stretch_update_ros_workspace',
+                                        'stretch_update_firmware'],
                                        ['--auto_install', '--undo_tag', *yes])
 
 
 def test_tool_undo_tag(capsys: pytest.CaptureFixture) -> None:
     """
-    A tool that moves repos takes --undo_tag, but not with --tag; other tools don't have it.
+    A tool that can undo takes --undo_tag, but not with --tag; other tools don't have it.
 
     Args:
         capsys: Pytest's output capture.
