@@ -11,6 +11,7 @@ on that, so each tool supports the same modes:
                      install the items left checked (the default)
     --yes            Install without asking, answering yes to every question
     --tag TAG        Check or install release TAG instead of the latest versions
+    --undo_tag       Return the repos --tag moved to where they were (tools with repos only)
 """
 
 from __future__ import annotations
@@ -144,6 +145,7 @@ class Updater:
     command = ''         # Console script, e.g. 'stretch_update_python_packages'
     title = ''           # Heading shown to the user, e.g. 'Python Packages'
     description = ''     # One-line --help description
+    can_undo_tag = False  # Whether --undo_tag is offered: --tag moves repos, recorded with tag_undo
 
     def __init__(self) -> None:
         """
@@ -152,6 +154,7 @@ class Updater:
         Attributes:
             tag: The release tag to check or install (stretch_update --tag), or None for
                 the latest versions. Set by run_cli() before check() is called.
+            undo_tag: Check and apply the undo of --tag instead (--undo_tag). Set like tag.
             answers: The answer to each of questions(), by key, set before apply() is
                 called. A question without an answer was answered no.
 
@@ -159,6 +162,7 @@ class Updater:
             None.
         """
         self.tag: str | None = None
+        self.undo_tag = False
         self.answers: dict[str, bool] = {}
 
     def check(self) -> CheckResult:
@@ -569,6 +573,10 @@ def build_parser(updater: Updater) -> argparse.ArgumentParser:
     parser.add_argument('--tag', metavar='TAG',
                         help='Check or install release TAG (e.g. v2026.12.9_1, see stretch_update --list-tags) '
                              'instead of the latest versions')
+    if updater.can_undo_tag:
+        parser.add_argument('--undo_tag', action='store_true',
+                            help='Return each repo that --tag moved to a release to the branch or commit it was on '
+                                 'before. With --check, only show what would be restored')
     return parser
 
 
@@ -605,34 +613,35 @@ def install(updater: Updater, items: list[UpdateItem], assume_yes: bool) -> int:
         Process exit status: 0 on success or when there is nothing to install,
         1 if declined, nothing was chosen, or any install failed.
     """
+    verb, done = ('restore', 'restored') if updater.undo_tag else ('install', 'installed')
     if not items:
-        print(_color(f'\nNothing to install for {updater.title.lower()}.', 'green', bold=True))
+        print(_color(f'\nNothing to {verb} for {updater.title.lower()}.', 'green', bold=True))
         return 0
     notes = updater.install_notes(items)
     if not assume_yes and can_choose():
-        print(_color('\nChoose what to install:', bold=True))
+        print(_color(f'\nChoose what to {verb}:', bold=True))
         for note in notes:
             print(_color(f'  ! {note}', 'yellow'))
         chosen = choose(items)
         if not chosen:
-            print('Nothing installed.')
+            print(f'Nothing {done}.')
             return 1
         items = chosen
     else:
-        print(_color('\nWill install:', bold=True))
+        print(_color(f'\nWill {verb}:', bold=True))
         for item in items:
             print(format_item(item))
         for note in notes:
             print(_color(f'  ! {note}', 'yellow'))
         if not assume_yes and not confirm('\nProceed?'):
-            print('Nothing installed.')
+            print(f'Nothing {done}.')
             return 1
     updater.answers = {q[0]: assume_yes or confirm(q[1], question_default(q)) for q in updater.questions(items)}
     ok = updater.apply(items, print)
     if ok:
-        print(_color(f'\n{updater.title}: installed.', 'green', bold=True))
+        print(_color(f'\n{updater.title}: {done}.', 'green', bold=True))
     else:
-        print(_color(f'\n{updater.title}: one or more installs failed (see above).', 'red', bold=True))
+        print(_color(f'\n{updater.title}: not everything was {done} (see above).', 'red', bold=True))
     return 0 if ok else 1
 
 
@@ -658,6 +667,10 @@ def run_cli(updater: Updater, argv: Sequence[str] | None = None) -> int:
         if not is_release_tag(args.tag):
             parser.error(f'--tag {args.tag}: release tags look like v2026.12.9_1')
         updater.tag = args.tag
+    if getattr(args, 'undo_tag', False):
+        if args.tag is not None:
+            parser.error('--undo_tag cannot be combined with --tag')
+        updater.undo_tag = True
 
     if not args.json:
         print(f'Checking {updater.title.lower()}...')
@@ -669,7 +682,10 @@ def run_cli(updater: Updater, argv: Sequence[str] | None = None) -> int:
         else:
             print_result(updater, result)
             pending = result.pending()
-            if pending:
+            if pending and updater.undo_tag:
+                print(_color(f'\n{len(pending)} to restore. Restore with: {updater.command} --undo_tag',
+                             'yellow', bold=True))
+            elif pending:
                 print(_color(f'\n{len(pending)} update(s) available. Install with: {updater.command} --auto_install',
                              'yellow', bold=True))
             elif result.exit_code() == EXIT_UP_TO_DATE:

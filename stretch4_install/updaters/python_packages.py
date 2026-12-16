@@ -18,7 +18,8 @@ With --tag, the core packages are installed from that release tag instead. A pac
 clone (the one its editable install runs from, else one in ~/repos or ~/stretch4_install) has
 the tag checked out there and is installed from it (pip install -e); the others are built from
 the tag on GitHub. A later run without --tag switches the clones back to their default branch,
-and reinstalls the others from PyPI.
+and reinstalls the others from PyPI. --undo_tag returns the clones to where they were before
+the release instead (see tag_undo.py), and reinstalls their packages from them.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ from stretch4_install.releases import (
     remote_tag_sha,
     repo_url,
 )
-from stretch4_install.updaters import gitutil
+from stretch4_install.updaters import gitutil, tag_undo
 from stretch4_install.updaters.base import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -412,6 +413,7 @@ class PythonPackagesUpdater(Updater):
     name = 'python_packages'
     command = 'stretch_update_python_packages'
     title = 'Python Packages'
+    can_undo_tag = True
     description = ('Install and update the Stretch 4 Python packages (hello-robot-stretch4-*) from PyPI, '
                    'and pull the git repos in ~/repos, ~/stretch4_install and those of editable installs.')
 
@@ -448,6 +450,8 @@ class PythonPackagesUpdater(Updater):
         # Package -> (clone, source folder to pip install -e, whether to check out the tag),
         # for the packages the latest _check_tag() installs from their clone
         self._tag_clones: dict[str, tuple[str, str, bool]] = {}
+        # Package -> clone, for the packages the latest _check_undo() can bring back
+        self._undo_clones: dict[str, str] = {}
 
     def check(self) -> CheckResult:
         """
@@ -455,10 +459,13 @@ class PythonPackagesUpdater(Updater):
         list public Stretch 4 packages and repos that aren't installed.
 
         With a tag, checks the core packages against that release instead (see _check_tag()).
+        With undo_tag, lists the clones to bring back from one (see _check_undo()).
 
         Returns:
             The check result.
         """
+        if self.undo_tag:
+            return self._check_undo()
         if self.tag:
             return self._check_tag()
         # stretch_update_ros_workspace offers the ROS 2 repos, to clone into the workspace
@@ -901,32 +908,91 @@ class PythonPackagesUpdater(Updater):
         Returns:
             Lines to show before the confirmation prompt.
         """
+        if self.undo_tag:
+            return ['The packages are reinstalled from their clones; stretch4_body and stretch4_pyhesai_wrapper '
+                    'are compiled, which takes a while.']
         if not self.tag:
             return []
         notes = [f'The packages are built from release {self.tag}; stretch4_body and '
                  'stretch4_pyhesai_wrapper are compiled, which takes a while.']
         if any(self._tag_clones.get(i.name, ('', '', False))[2] for i in items):
-            notes.append(f'Clones are left at {self.tag} (a detached HEAD); their branches are kept.')
+            notes.append(f'Clones are left at {self.tag} (a detached HEAD); their branches are kept. '
+                         'Return to them with: stretch_update --undo_tag')
         return notes
 
-    def _checkout_tag(self, clone: str, log: Log) -> bool:
+    def _check_undo(self) -> CheckResult:
         """
-        Check out release tag self.tag in a clone, fetching it first.
+        List the clones --tag moved to a release, and what they go back to.
+
+        Returns:
+            The check result. Packages built from a release on GitHub have no clone to bring
+            back, so they are named in a warning.
+        """
+        result = CheckResult()
+        installed = installed_packages()
+        self._undo_clones = {}
+        for clone, record in tag_undo.records(self.name).items():
+            package = record['package']
+            _, version, _ = installed.get(normalize(package), (package, '', None))
+            item = UpdateItem(key=package, name=package, status=STATUS_INFO, group=GROUP_PACKAGES,
+                              installed=f'{version} ({record["tag"]})' if version else '')
+            tag_undo.describe(item, clone, record, f'pip install -e from {tilde(clone)}')
+            self._undo_clones[package] = clone
+            result.items.append(item)
+        built = sorted(p for p, (rev, _) in installed_git_revisions().items() if is_release_tag(rev))
+        if built:
+            result.warnings.append(f'Built from a release on GitHub, with no clone to return: {", ".join(built)}. '
+                                   f'Reinstall from PyPI with: {self.command} --auto_install')
+        return result
+
+    def _apply_undo(self, items: list[UpdateItem], log: Log) -> bool:
+        """
+        Return clones to where they were before a release, then reinstall their packages.
 
         Args:
-            clone: The clone's top folder.
+            items: Items from the latest _check_undo() to restore.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every clone was returned and its package reinstalled. A clone whose package
+            failed to reinstall keeps its record, so undoing again retries it.
+        """
+        self._updated = set()
+        restored = [i.name for i in items if tag_undo.restore(self._undo_clones[i.name], log)]
+        ok = len(restored) == len(items)
+        if not restored:
+            return ok
+        sources = [arg for p in restored for arg in ('-e', tag_undo.get(self._undo_clones[p])['source'])]
+        if not run_command([sys.executable, '-m', 'pip', 'install', *sources], log, env=pip_env()):
+            return False
+        for package in restored:
+            tag_undo.forget(self._undo_clones[package])
+        self._updated = {normalize(p) for p in restored}
+        return self._run_after_update(log) and ok
+
+    def _checkout_tag(self, package: str, log: Log) -> bool:
+        """
+        Check out release tag self.tag in a package's clone, fetching it first, and record
+        where the clone was for --undo_tag.
+
+        Args:
+            package: The package, one of self._tag_clones.
             log: Called with each line of progress output.
 
         Returns:
             True if the clone is at the tag. One with uncommitted changes is left alone.
         """
+        clone, source, _ = self._tag_clones[package]
         ok, changes = gitutil.git(clone, 'status', '--porcelain', '--untracked-files=no')
         if not ok or changes:
             # Changed since the check: the checkout would carry the changes over
             log(f'{tilde(clone)} has uncommitted changes, so {self.tag} was not checked out: commit or stash them.')
             return False
+        if not run_command(['git', 'fetch', 'origin', 'tag', self.tag, '--no-tags'], log, cwd=clone,
+                           env=gitutil.GIT_ENV):
+            return False
+        tag_undo.record(clone, self.tag, self.name, log, package=package, source=source)
         return all(run_command(['git', *cmd], log, cwd=clone, env=gitutil.GIT_ENV) for cmd in (
-            ['fetch', 'origin', 'tag', self.tag, '--no-tags'],
             ['-c', 'advice.detachedHead=false', 'checkout', self.tag],
             ['submodule', 'update', '--init', '--recursive']))
 
@@ -947,26 +1013,30 @@ class PythonPackagesUpdater(Updater):
         packages = [i.name for i in items if i.group == GROUP_PACKAGES]
         if not packages:
             return True
-        moved: list[tuple[str, str]] = []
+        # Clone, the branch or commit it was on, and its --undo_tag record from an earlier release
+        moved: list[tuple[str, str, dict | None]] = []
         ok = True
-        for clone, _, checkout in (self._tag_clones[p] for p in packages if p in self._tag_clones):
+        for package in packages:
+            clone, _, checkout = self._tag_clones.get(package, ('', '', False))
             if not checkout:
                 continue
             _, branch = gitutil.git(clone, 'rev-parse', '--abbrev-ref', 'HEAD')
             _, head = gitutil.git(clone, 'rev-parse', 'HEAD')
-            moved.append((clone, head if branch == 'HEAD' else branch))
-            ok = self._checkout_tag(clone, log)
+            moved.append((clone, head if branch == 'HEAD' else branch, tag_undo.get(clone)))
+            ok = self._checkout_tag(package, log)
             if not ok:
                 break
         if not (ok and self._pip_install_tag(packages, log)):
-            for clone, original in moved:
+            for clone, original, record in moved:
                 _, branch = gitutil.git(clone, 'rev-parse', '--abbrev-ref', 'HEAD')
                 if original in (branch, gitutil.git(clone, 'rev-parse', 'HEAD')[1]):
                     continue
-                run_command(['git', '-c', 'advice.detachedHead=false', 'checkout', original], log, cwd=clone,
-                            env=gitutil.GIT_ENV)
+                back = run_command(['git', '-c', 'advice.detachedHead=false', 'checkout', original], log, cwd=clone,
+                                   env=gitutil.GIT_ENV)
                 run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=clone,
                             env=gitutil.GIT_ENV)
+                if back and record is None:
+                    tag_undo.forget(clone)    # Nothing left to undo
             return False
         self._updated = {normalize(p) for p in packages}
         return self._run_after_update(log)
@@ -1001,7 +1071,7 @@ class PythonPackagesUpdater(Updater):
 
         Packages built from a release tag are first reinstalled from PyPI, since pip would
         keep them when PyPI has the same version string. With a tag, installs from that
-        release instead (see _apply_tag()).
+        release instead (see _apply_tag()); with undo_tag, undoes that (see _apply_undo()).
 
         Args:
             items: Items from the latest check() to install.
@@ -1010,6 +1080,8 @@ class PythonPackagesUpdater(Updater):
         Returns:
             True if every install succeeded.
         """
+        if self.undo_tag:
+            return self._apply_undo(items, log)
         if self.tag:
             return self._apply_tag(items, log)
         ok = True
@@ -1056,6 +1128,7 @@ class PythonPackagesUpdater(Updater):
                     ok &= rebuilt
                     if rebuilt:
                         self._updated.add(normalize(self._editable_packages[path]))
+                        tag_undo.forget(path)    # On the latest version now, so there is no release to undo
             elif item.key.startswith('clone:'):
                 os.makedirs(self.repos_dir, exist_ok=True)
                 dest = os.path.join(self.repos_dir, item.name)

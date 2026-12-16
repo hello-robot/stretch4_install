@@ -1,12 +1,14 @@
 """Tests of stretch_update_ros_workspace, with git, rosdep and colcon replaced by fakes."""
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from unittest import mock
 
 import pytest
 
-from stretch4_install.updaters import gitutil, python_packages, ros_workspace
+from stretch4_install.updaters import gitutil, python_packages, ros_workspace, tag_undo
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     EXIT_UP_TO_DATE,
@@ -17,6 +19,7 @@ from stretch4_install.updaters.base import (
     STATUS_OK,
     STATUS_OPTIONAL,
     STATUS_UPDATE,
+    UpdateItem,
 )
 from stretch4_install.updaters.ros_workspace import (
     GROUP_AVAILABLE_GIT,
@@ -469,3 +472,51 @@ def test_release_checkout_goes_back_to_branch(workspace: RosWorkspaceUpdater) ->
     assert cmds[:3] == [['git', 'checkout', 'jazzy'], ['git', 'pull', '--ff-only'],
                         ['git', 'submodule', 'update', '--init', '--recursive']]
     assert 'colcon build' in cmds[3][2]
+
+
+def test_undo_tag_returns_repos_and_rebuilds(workspace: RosWorkspaceUpdater) -> None:
+    """
+    --undo_tag returns a real repo to the branch it was on before the release, then rebuilds. A
+    failed rebuild keeps the record, so undoing again retries it; a successful one ends the undo.
+
+    Args:
+        workspace: The workspace fixture.
+
+    Returns:
+        None.
+    """
+    def git(repo: str, *args: str) -> str:
+        return subprocess.run(['git', '-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def run(cmd: list[str], log: object, cwd: str | None = None, **_: object) -> bool:
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, check=False).returncode == 0
+
+    repo, remote = os.path.join(workspace.src, 'stretch4_ros2'), os.path.join(workspace.ws, 'remote')
+    os.makedirs(remote)
+    git(remote, 'init', '-q', '-b', 'jazzy')
+    git(remote, 'commit', '-qm', 'one', '--allow-empty')
+    git(remote, 'tag', TAG)
+    git(remote, 'commit', '-qm', 'two', '--allow-empty')
+    shutil.rmtree(repo, ignore_errors=True)
+    git(workspace.ws, 'clone', '-q', '--no-tags', remote, repo)
+    git(repo, 'checkout', '-q', '-b', 'feature/mine')
+
+    with mock.patch.object(ros_workspace, 'run_command', side_effect=run), \
+            mock.patch.object(tag_undo, 'run_command', side_effect=run), \
+            mock.patch.object(workspace, 'rebuild', return_value=True) as rebuild:
+        workspace.tag = TAG
+        workspace._expected = {'stretch4_ros2': {'url': remote}}
+        item = UpdateItem(key='stretch4_ros2', name='stretch4_ros2', status=STATUS_UPDATE, action='Checkout')
+        assert workspace.apply([item], print)
+        assert git(repo, 'rev-parse', 'HEAD') == git(repo, 'rev-parse', TAG)
+
+        workspace.tag, workspace.undo_tag = None, True
+        items = workspace.check().pending()
+        assert [(i.key, i.installed, i.available) for i in items] == [('stretch4_ros2', TAG, 'feature/mine')]
+        rebuild.return_value = False
+        assert not workspace.apply(items, print)
+        assert git(repo, 'rev-parse', '--abbrev-ref', 'HEAD') == 'feature/mine'
+        rebuild.return_value = True
+        assert workspace.apply(workspace.check().pending(), print)
+        assert not workspace.check().items
