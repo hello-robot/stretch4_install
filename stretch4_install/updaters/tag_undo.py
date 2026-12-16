@@ -1,10 +1,13 @@
 """
-Where each repo was before a tagged release was checked out in it, for --undo_tag.
+Where each repo was, and each board's firmware, before a tagged release, for --undo_tag.
 
 Installing with --tag calls record() on a repo before it is moved to the tag, and
 --undo_tag checks out what was recorded. The records are kept in
 ~/.local/state/stretch4_install/before_tag.json, by repo path. Installing one release over
 another keeps the first record, so --undo_tag goes back to before any of them.
+
+The firmware version of each board flashed with --tag is recorded the same way, by board, in
+firmware_before_tag.json next to it.
 """
 
 from __future__ import annotations
@@ -24,26 +27,36 @@ from stretch4_install.updaters.base import (
 )
 
 
-def state_path() -> str:
+REPOS_FILE = 'before_tag.json'
+FIRMWARE_FILE = 'firmware_before_tag.json'
+
+
+def state_path(name: str = REPOS_FILE) -> str:
     """
-    Path of the file holding the records.
+    Path of a file holding records.
+
+    Args:
+        name: REPOS_FILE or FIRMWARE_FILE.
 
     Returns:
         The path, in $XDG_STATE_HOME or ~/.local/state.
     """
     state = os.environ.get('XDG_STATE_HOME') or home_path('.local', 'state')
-    return os.path.join(state, 'stretch4_install', 'before_tag.json')
+    return os.path.join(state, 'stretch4_install', name)
 
 
-def _load() -> dict[str, dict]:
+def _load(name: str = REPOS_FILE) -> dict[str, dict]:
     """
-    Read every record.
+    Read every record of a file.
+
+    Args:
+        name: REPOS_FILE or FIRMWARE_FILE.
 
     Returns:
-        A mapping from each repo's real path to its record; empty if there are none.
+        A mapping from each repo's real path, or each board, to its record; empty if there are none.
     """
     try:
-        with open(state_path(), encoding='utf-8') as f:
+        with open(state_path(name), encoding='utf-8') as f:
             records = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -92,18 +105,91 @@ def put(repo: str, record: dict | None) -> None:
     Raises:
         OSError: If the records can't be written.
     """
-    entries, path = _load(), os.path.realpath(repo)
-    if entries.get(path) == record:
+    _put(REPOS_FILE, os.path.realpath(repo), record)
+
+
+def _put(name: str, key: str, record: dict | None) -> None:
+    """
+    Replace or remove one record of a file.
+
+    Args:
+        name: REPOS_FILE or FIRMWARE_FILE.
+        key: The repo's real path, or the board.
+        record: The new record, or None to remove it.
+
+    Returns:
+        None.
+
+    Raises:
+        OSError: If the records can't be written.
+    """
+    entries = _load(name)
+    if entries.get(key) == record:
         return
     if record is None:
-        del entries[path]
+        del entries[key]
     else:
-        entries[path] = record
-    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
-    tmp = state_path() + '.tmp'
+        entries[key] = record
+    path = state_path(name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(entries, f, indent=1)
-    os.replace(tmp, state_path())
+    os.replace(tmp, path)
+
+
+def firmware_records() -> dict[str, dict]:
+    """
+    What each board flashed with --tag had before.
+
+    Returns:
+        A mapping from board to its record: version ('' if the board couldn't report it), tag
+        (the latest one flashed) and flashed (the version of every tag flashed since).
+    """
+    return _load(FIRMWARE_FILE)
+
+
+def record_firmware(device: str, version: str, target: str, tag: str, log: Log) -> None:
+    """
+    Record a board's firmware version, right before a release's firmware is flashed to it.
+
+    A board still at the firmware of a release flashed before keeps its record, so undoing
+    goes back to before that release too.
+
+    Args:
+        device: The board.
+        version: The version it has, or '' if it can't report it.
+        target: The version about to be flashed, spelled like version.
+        tag: The release tag.
+        log: Called with a message if the record can't be saved.
+
+    Returns:
+        None.
+    """
+    entry = firmware_records().get(device)
+    if entry is None or version not in entry['flashed']:
+        entry = {'version': version, 'flashed': []}
+    flashed = entry['flashed'] + ([target] if target not in entry['flashed'] else [])
+    try:
+        _put(FIRMWARE_FILE, device, {**entry, 'tag': tag, 'flashed': flashed})
+    except OSError as e:
+        log(f"Couldn't record that {device} had firmware {version}, so --undo_tag won't restore it: {e}")
+
+
+def forget_firmware(device: str) -> None:
+    """
+    Drop a board's record, once it is undone or updated to the latest firmware.
+
+    Args:
+        device: The board.
+
+    Returns:
+        None.
+    """
+    try:
+        _put(FIRMWARE_FILE, device, None)
+    except OSError:
+        pass    # A record left behind is only offered again
 
 
 def _head(repo: str) -> tuple[str, str]:

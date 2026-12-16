@@ -9,7 +9,7 @@ from unittest import mock
 
 import pytest
 
-from stretch4_install.updaters import firmware
+from stretch4_install.updaters import firmware, tag_undo
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     STATUS_ERROR,
@@ -115,6 +115,19 @@ class FakeInstalled:
             True if it did.
         """
         return self.boards.get(device) is not None
+
+    def is_protocol_supported(self, device: str, protocol: str) -> bool:
+        """
+        Whether stretch4_body supports a firmware protocol: every one but p12 here.
+
+        Args:
+            device: The board.
+            protocol: The protocol, e.g. 'p13'.
+
+        Returns:
+            True if it does.
+        """
+        return protocol != 'p12'
 
     def get_version(self, device: str) -> FakeVersion:
         """
@@ -508,3 +521,131 @@ def test_source_firmware_version() -> None:
     with mock.patch.object(firmware.gitutil, 'git', return_value=(False, '')):
         assert firmware.source_firmware_version(REPO, TAG, 'hello_pimu2') is None
     assert set(firmware.SKETCHES) == set(DEVICES)
+
+
+PIMU, LIFT, ARM, ESP, PIXART = ('hello-power-periph', 'hello-motor-lift', 'hello-motor-arm', 'hello-esp32',
+                                'hello-pixart-j3')
+
+
+def flash_tag(installed: dict[str, str | None], ok: bool = True) -> None:
+    """
+    Flash everything the check with TAG offers, with the flashing itself faked.
+
+    Args:
+        installed: Installed version per board, as FakeInstalled takes them.
+        ok: Whether flashing succeeds.
+
+    Returns:
+        None.
+    """
+    updater, result = run_tag_check(FakeInstalled(installed))
+    with mock.patch.object(firmware, 'run_command', return_value=ok):
+        assert updater.apply(result.pending(), print) == ok
+
+
+def run_undo_check(installed: dict[str, str | None], published: dict[str, list[str]]):
+    """
+    Check with --undo_tag.
+
+    Args:
+        installed: Installed version per board, as FakeInstalled takes them.
+        published: The release binaries per board; none at all is what being offline looks like.
+
+    Returns:
+        A tuple of the updater, its check result and the items by board.
+    """
+    module = types.ModuleType('firmware_available')
+    module.FirmwareAvailable = lambda use_device: types.SimpleNamespace(
+        versions={d: [FakeVersion(v) for v in published.get(d, [])] for d in use_device})
+    updater = FirmwareUpdater()
+    updater.undo_tag = True
+    with mock.patch.object(firmware, 'robot_hardware_present', return_value=True), \
+            mock.patch.object(firmware, 'read_installed', return_value=(FakeInstalled(installed), None)), \
+            mock.patch.dict(sys.modules, {**fake_recommended({}),
+                                          'stretch4_body.core.factory.firmware_available': module}):
+        result = updater.check()
+    return updater, result, {i.key: i for i in result.items}
+
+
+def test_undo_tag_flashes_the_version_from_before() -> None:
+    """
+    Boards flashed with a tag are flashed with the release binary of the version they had before,
+    named as the binaries are. Boards the tag didn't flash aren't listed, and after a successful
+    undo there is nothing left.
+
+    Returns:
+        None.
+    """
+    flash_tag({PIMU: 'hello-pimu2.v0.1.12p13', LIFT: 'hello-stepper2.v0.1.7p8', ARM: 'hello-stepper2.v0.1.8p8'})
+    now = {PIMU: 'hello-pimu2.v0.1.13p13', LIFT: 'hello-stepper2.v0.1.8p8', ARM: 'hello-stepper2.v0.1.8p8'}
+    updater, result, items = run_undo_check(now, {PIMU: ['hello_pimu2.v0.1.12p13'],
+                                                  LIFT: ['hello_stepper2.v0.1.7p8', 'hello_stepper2.v0.1.8p8']})
+    assert set(items) == {PIMU, LIFT}
+    assert (items[PIMU].status, items[PIMU].available) == (STATUS_UPDATE, 'hello_pimu2.v0.1.12p13')
+    assert 'lower the lift' in updater.install_notes(result.pending())[0]
+    with mock.patch.object(firmware, 'run_command', return_value=True) as run:
+        assert updater.apply(result.pending(), print)
+    assert run.call_args.args[0] == [sys.executable, '-m', 'stretch4_install.updaters.firmware_source', '--binaries',
+                                     f'{PIMU}=hello_pimu2.v0.1.12p13', f'{LIFT}=hello_stepper2.v0.1.7p8']
+    assert run.call_args.kwargs['interactive']
+    assert tag_undo.firmware_records() == {} and not run_undo_check(now, {})[1].items
+
+
+def test_undo_tag_after_an_interrupted_undo() -> None:
+    """
+    When flashing stops partway (e.g. the ESP32 powers off the robot), the records are kept: boards
+    already back are up to date, and the others are offered again.
+
+    Returns:
+        None.
+    """
+    flash_tag({PIMU: 'hello-pimu2.v0.1.12p13', LIFT: 'hello-stepper2.v0.1.7p8'}, ok=False)
+    _, _, items = run_undo_check({PIMU: 'hello-pimu2.v0.1.12p13', LIFT: 'hello-stepper2.v0.1.8p8'},
+                                 {LIFT: ['hello_stepper2.v0.1.7p8']})
+    assert (items[PIMU].status, items[PIMU].action) == (STATUS_OK, '')
+    assert items[LIFT].status == STATUS_UPDATE
+
+
+def test_undo_tag_leaves_boards_it_cannot_restore() -> None:
+    """
+    A board is not flashed when its earlier version is unknown, has no release binary or isn't
+    supported by stretch4_body, when it was flashed since, or when GitHub can't be reached.
+
+    Returns:
+        None.
+    """
+    before = {PIMU: 'hello-pimu2.v0.1.8p12', LIFT: 'hello-stepper2.v0.1.6p8', ARM: 'hello-stepper2.v0.1.7p8',
+              ESP: 'hello-esp.v0.1.9p1', PIXART: None}
+    flash_tag(before)
+    now = {PIMU: 'hello-pimu2.v0.1.13p13', LIFT: 'hello-stepper2.v0.1.8p8', ARM: 'hello-stepper2.v0.1.9p8',
+           ESP: 'hello-esp.v0.2.0p1', PIXART: None}
+    published = {PIMU: ['hello_pimu2.v0.1.8p12'], LIFT: ['hello_stepper2.v0.1.6p8'],
+                 ARM: ['hello_stepper2.v0.1.7p8'], ESP: ['hello_esp.v0.2.0p1']}
+    _, result, items = run_undo_check(now, published)
+    assert [i.key for i in result.pending()] == [LIFT]
+    assert items[PIMU].status == STATUS_ERROR and 'p12 is not supported' in items[PIMU].detail
+    assert items[ESP].status == STATUS_ERROR and 'no release binary' in items[ESP].detail
+    assert items[ARM].status == items[PIXART].status == STATUS_INFO
+
+    _, result, _ = run_undo_check(now, {})
+    assert not result.pending() and not result.complete
+
+
+def test_undo_tag_goes_back_to_before_the_first_release() -> None:
+    """
+    Flashing a second release keeps the version from before the first; flashing the latest
+    firmware without a tag ends the undo.
+
+    Returns:
+        None.
+    """
+    flash_tag({LIFT: 'hello-stepper2.v0.1.6p8'})
+    tag_undo.record_firmware(LIFT, 'hello_stepper2.v0.1.8p8', 'hello_stepper2.v0.1.9p8', 'v2026.12.16_1', print)
+    _, _, items = run_undo_check({LIFT: 'hello-stepper2.v0.1.9p8'}, {LIFT: ['hello_stepper2.v0.1.6p8']})
+    assert items[LIFT].available == 'hello_stepper2.v0.1.6p8'
+
+    item = UpdateItem(key=LIFT, name=LIFT, status=STATUS_UPDATE, action='Flash')
+    with mock.patch('shutil.which', return_value='/usr/bin/REx_firmware_updater'), \
+            mock.patch.object(firmware, 'run_command', return_value=True):
+        assert FirmwareUpdater().apply([item], print)
+    assert tag_undo.firmware_records() == {}
