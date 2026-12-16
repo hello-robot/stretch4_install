@@ -85,16 +85,17 @@ def gh(*args: str) -> tuple[bool, str, str]:
 
 def require_gh() -> str | None:
     """
-    Check that gh is installed and logged in.
+    Check that gh is installed and its active account can access GitHub.
 
     Returns:
-        None if it is, else what to fix.
+        None if it can, else what to fix.
     """
     if shutil.which('gh') is None:
         return 'gh is not installed: see https://cli.github.com'
-    ok, _, err = gh('auth', 'status', '--active')
+    # gh auth status --active would do, but the gh in Ubuntu 24.04 (2.45) doesn't have --active
+    ok, _, err = gh('api', 'user')
     if not ok:
-        return f'gh is not logged in: run gh auth login ({err})'
+        return f'gh could not access GitHub: {err}\nIf it is not logged in, run: gh auth login'
     return None
 
 
