@@ -1,5 +1,6 @@
 """Tests of stretch_update_python_packages, with PyPI, GitHub and pip replaced by fakes."""
 
+import subprocess
 import sys
 from pathlib import Path
 from unittest import mock
@@ -605,7 +606,7 @@ def run_tag_check(tmp_path: Path, tag_shas: dict[str, tuple[bool, str]]):
     """
     installed = {BODY: (BODY, '2026.1.1', None), URDF: (URDF, '2026.1.1', str(tmp_path / 'stretch4_urdf')),
                  INSTALL: (INSTALL, '2026.12.8', None)}
-    updater = PythonPackagesUpdater(repos_dir=str(tmp_path))
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path), install_clone=str(tmp_path / 'none'))
     updater.tag = TAG
     with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
             mock.patch.object(python_packages, 'installed_git_revisions', return_value={INSTALL: (TAG, 'tagsha')}), \
@@ -621,8 +622,8 @@ def run_tag_check(tmp_path: Path, tag_shas: dict[str, tuple[bool, str]]):
 
 def test_tag_check_classifies_core_packages(tmp_path: Path) -> None:
     """
-    With a tag, each core package is compared with the release: editable installs are left alone,
-    and a repo without the tag, or unreachable, is a problem.
+    With a tag, each core package is compared with the release: an editable install that isn't in
+    a git checkout is left alone, and a repo without the tag, or unreachable, is a problem.
 
     Args:
         tmp_path: Pytest's temporary directory.
@@ -668,6 +669,215 @@ def test_tag_apply_builds_from_the_tag(tmp_path: Path) -> None:
     with mock.patch.object(python_packages, 'run_command', return_value=False) as run:
         assert not updater.apply(items, print)
     assert run.call_count == 1
+
+
+def git(repo: Path, *args: str) -> str:
+    """
+    Run git in a test repo.
+
+    Args:
+        repo: The repo.
+        *args: The git arguments.
+
+    Returns:
+        Stripped stdout.
+    """
+    return subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def make_clone(tmp_path: Path, repo: str, package: str) -> tuple[Path, str]:
+    """
+    Clone a package's repo whose remote has release TAG one commit behind main, and not fetched yet.
+
+    Args:
+        tmp_path: Pytest's temporary directory; the clone goes in its repos folder.
+        repo: The repo name.
+        package: The pip package its pyproject.toml names.
+
+    Returns:
+        A tuple of the clone and the commit the tag points at.
+    """
+    remote, clone = tmp_path / 'remotes' / repo, tmp_path / 'repos' / repo
+    remote.mkdir(parents=True)
+    git(remote, 'init', '-q', '-b', 'main')
+    (remote / 'pyproject.toml').write_text(f'[project]\nname = "{package}"\n')
+    git(remote, 'add', '.')
+    git(remote, 'commit', '-qm', 'release')
+    sha = git(remote, 'rev-parse', 'HEAD')
+    (remote / 'new.txt').write_text('new')
+    git(remote, 'add', '.')
+    git(remote, 'commit', '-qm', 'after the release')
+    clone.parent.mkdir(exist_ok=True)
+    git(tmp_path, 'clone', '-q', str(remote), str(clone))
+    git(remote, 'tag', TAG, sha)
+    return clone, sha
+
+
+def run_clone_tag_check(tmp_path: Path, installed: dict[str, tuple[str, str, str | None]], shas: dict[str, str],
+                        origin_org: str = 'hello-robot'):
+    """
+    Check against release TAG with clones made by make_clone().
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        installed: The installed packages, as installed_packages() returns them.
+        shas: The commit the tag points at per repo name.
+        origin_org: The GitHub organization the clones' origin is taken to be in.
+
+    Returns:
+        A tuple of the updater and the check's items by key.
+    """
+    updater = PythonPackagesUpdater(repos_dir=str(tmp_path / 'repos'), install_clone=str(tmp_path / 'none'))
+    updater.tag = TAG
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'org_repo_name', side_effect=lambda url: (
+                url.rsplit('/', 1)[1] if origin_org == 'hello-robot' else None)), \
+            mock.patch.object(python_packages, 'remote_tag_sha',
+                              side_effect=lambda url, tag: (True, shas.get(url.rsplit('/', 1)[1], 'tagsha'))):
+        return updater, {i.key: i for i in updater.check().items}
+
+
+def run_git_only(pip_ok: bool = True):
+    """
+    Stand in for run_command that runs git for real and only records pip.
+
+    Args:
+        pip_ok: Whether the pip commands succeed.
+
+    Returns:
+        A Mock to patch over run_command.
+    """
+    def run(cmd: list[str], log: object, cwd: str | None = None, **_: object) -> bool:
+        if cmd[0] == 'git':
+            return subprocess.run(cmd, cwd=cwd, capture_output=True, check=False).returncode == 0
+        return pip_ok
+    return mock.Mock(side_effect=run)
+
+
+def test_tag_checks_out_clones_and_installs_them_editable(tmp_path: Path) -> None:
+    """
+    With a tag, the clone of an editable install, and one in ~/repos whose package was installed
+    from PyPI, are both checked out at the tag, then pip installed together with -e. A package
+    without a clone is still built from GitHub. Checking again finds them up to date.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, urdf_sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    kinematics, kinematics_sha = make_clone(tmp_path, 'stretch4_kinematics', KINEMATICS)
+    shas = {'stretch4_urdf': urdf_sha, 'stretch4_kinematics': kinematics_sha}
+    installed = {URDF: (URDF, '2026.1.1', str(urdf)), KINEMATICS: (KINEMATICS, '2026.1.1', None),
+                 BODY: (BODY, '2026.1.1', None)}
+    updater, items = run_clone_tag_check(tmp_path, installed, shas)
+    assert (items[URDF].status, items[URDF].installed) == (STATUS_UPDATE, '2026.1.1 (main)')
+    assert f'check out {TAG}' in items[URDF].detail and 'pip install -e' in items[URDF].detail
+    assert items[KINEMATICS].status == STATUS_UPDATE
+
+    chosen = [items[BODY], items[URDF], items[KINEMATICS]]
+    assert any('detached HEAD' in n for n in updater.install_notes(chosen))
+    assert not any('detached HEAD' in n for n in updater.install_notes([items[BODY]]))
+    with mock.patch.object(python_packages, 'run_command', run_git_only()) as run:
+        assert updater.apply(chosen, print)
+    assert git(urdf, 'rev-parse', 'HEAD') == urdf_sha and git(kinematics, 'rev-parse', 'HEAD') == kinematics_sha
+    pip = [c.args[0][3:] for c in run.call_args_list if c.args[0][0] == sys.executable]
+    assert pip == [['install', '--force-reinstall', '--no-deps',
+                    f'{BODY} @ git+https://github.com/hello-robot/stretch4_body@{TAG}'],
+                   ['install', BODY, '-e', str(urdf), '-e', str(kinematics)]]
+
+    installed[KINEMATICS] = (KINEMATICS, '2026.1.1', str(kinematics))
+    _, items = run_clone_tag_check(tmp_path, installed, shas)
+    assert items[URDF].status == items[KINEMATICS].status == STATUS_OK
+
+
+def test_tag_install_failure_returns_the_clones(tmp_path: Path) -> None:
+    """
+    When pip fails, the clones go back to their branch, so the next check doesn't take the release
+    for installed.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    updater, items = run_clone_tag_check(tmp_path, {URDF: (URDF, '2026.1.1', str(urdf))}, {'stretch4_urdf': sha})
+    with mock.patch.object(python_packages, 'run_command', run_git_only(pip_ok=False)):
+        assert not updater.apply([items[URDF]], print)
+    assert git(urdf, 'rev-parse', '--abbrev-ref', 'HEAD') == 'main'
+
+
+def test_tag_leaves_a_clone_with_uncommitted_changes(tmp_path: Path) -> None:
+    """
+    A clone with uncommitted changes is a problem and isn't checked out, also when they were made
+    after the check.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    installed = {URDF: (URDF, '2026.1.1', str(urdf))}
+    updater, before = run_clone_tag_check(tmp_path, installed, {'stretch4_urdf': sha})
+    (urdf / 'new.txt').write_text('mine')
+    _, items = run_clone_tag_check(tmp_path, installed, {'stretch4_urdf': sha})
+    assert (items[URDF].status, items[URDF].action) == (STATUS_ERROR, '')
+    assert 'uncommitted changes' in items[URDF].detail
+
+    with mock.patch.object(python_packages, 'run_command') as run:
+        assert not updater.apply([before[URDF]], print)
+    run.assert_not_called()
+    assert git(urdf, 'rev-parse', '--abbrev-ref', 'HEAD') == 'main' and (urdf / 'new.txt').read_text() == 'mine'
+
+
+def test_tag_rebuilds_a_stale_build_of_the_release(tmp_path: Path) -> None:
+    """
+    A clone already at the tag whose install was built from another commit (stretch4_body names it
+    in its version) is reinstalled without a checkout; one built from the tag is up to date.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    body, sha = make_clone(tmp_path, 'stretch4_body', BODY)
+    git(body, 'reset', '-q', '--hard', sha)
+    shas = {'stretch4_body': sha}
+    _, items = run_clone_tag_check(tmp_path, {BODY: (BODY, f'2026.1.1+{sha[:7]}', str(body))}, shas)
+    assert items[BODY].status == STATUS_OK
+
+    other = 'b' * 7 if not sha.startswith('b' * 7) else 'c' * 7
+    updater, items = run_clone_tag_check(tmp_path, {BODY: (BODY, f'2026.1.1+{other}', str(body))}, shas)
+    assert items[BODY].status == STATUS_UPDATE
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([items[BODY]], print)
+    assert [c.args[0] for c in run.call_args_list] == [[sys.executable, '-m', 'pip', 'install', '-e', str(body)]]
+
+
+def test_tag_ignores_a_fork_in_repos(tmp_path: Path) -> None:
+    """
+    A clone in ~/repos that isn't of hello-robot's repo isn't used: the package is built from GitHub.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    _, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    updater, items = run_clone_tag_check(tmp_path, {}, {'stretch4_urdf': sha}, origin_org='someone')
+    with mock.patch.object(python_packages, 'run_command', return_value=True) as run:
+        assert updater.apply([items[URDF]], print)
+    assert '--force-reinstall' in run.call_args_list[0].args[0] and not any(
+        '-e' in c.args[0] for c in run.call_args_list)
 
 
 def test_after_update_commands_are_offered_and_run(tmp_path: Path) -> None:

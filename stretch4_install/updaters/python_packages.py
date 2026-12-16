@@ -14,8 +14,11 @@ repo asks whether to pip install it from the clone as well, as an editable insta
 Updating stretch4_body asks whether to restart the Stretch Body Server, and updating
 stretch4_tray whether to reset the tray to its default configuration (AFTER_UPDATE).
 
-With --tag, the core packages are built from that release tag of their GitHub repos
-instead. A later run without --tag reinstalls them from PyPI.
+With --tag, the core packages are installed from that release tag instead. A package with a
+clone (the one its editable install runs from, else one in ~/repos or ~/stretch4_install) has
+the tag checked out there and is installed from it (pip install -e); the others are built from
+the tag on GitHub. A later run without --tag switches the clones back to their default branch,
+and reinstalls the others from PyPI.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from importlib.metadata import Distribution, distributions
 from stretch4_install.paths import home_path
 from stretch4_install.releases import (
     is_release_tag,
+    org_repo_name,
     package_repo,
     package_requirement,
     remote_tag_sha,
@@ -276,6 +280,24 @@ def clone_package_name(path: str) -> str | None:
         return None
 
 
+def built_from_other_commit(version: str, sha: str) -> bool:
+    """
+    Whether an editable install was built from another commit than its clone is at.
+
+    stretch4_body puts the commit it was built from in its version (e.g.
+    2026.12.6+5e889af), so its compiled code is known to be stale once the clone moves.
+
+    Args:
+        version: The installed version.
+        sha: The full commit the clone is at.
+
+    Returns:
+        True if the version names a commit other than sha; False if it names none.
+    """
+    m = re.search(r'\+g?([0-9a-f]{7,40})\b', version)
+    return m is not None and not sha.startswith(m.group(1))
+
+
 def tilde(path: str) -> str:
     """
     Shorten a path in the home directory for display.
@@ -423,6 +445,9 @@ class PythonPackagesUpdater(Updater):
         self._updated: set[str] = set()
         # Packages built from a release tag that the latest check reports, to reinstall from PyPI
         self._from_release: set[str] = set()
+        # Package -> (clone, source folder to pip install -e, whether to check out the tag),
+        # for the packages the latest _check_tag() installs from their clone
+        self._tag_clones: dict[str, tuple[str, str, bool]] = {}
 
     def check(self) -> CheckResult:
         """
@@ -750,13 +775,46 @@ class PythonPackagesUpdater(Updater):
             ok &= run_command([exe, *cmd[1:]], log)
         return ok
 
+    def _core_clones(self, installed: dict[str, tuple[str, str, str | None]]) -> dict[str, tuple[str, str]]:
+        """
+        Find the clone each core package is installed from when installing a release.
+
+        That is the clone its editable install runs from, else a clone of its hello-robot
+        repo in ~/repos, else ~/stretch4_install.
+
+        Args:
+            installed: The installed packages, as installed_packages() returns them.
+
+        Returns:
+            A mapping from normalized package name to (clone, source folder to install).
+        """
+        core = {normalize(n) for n in CORE_PACKAGES}
+        out = {}
+        for display, _, local in installed.values():
+            if local and normalize(display) in core:
+                ok, top = gitutil.git(local, 'rev-parse', '--show-toplevel')
+                if ok and top:
+                    out[normalize(display)] = (top, local)
+        for path in [*gitutil.repos_in(self.repos_dir), self.install_clone]:
+            if not os.path.exists(os.path.join(path, '.git')):
+                continue
+            key = normalize(clone_package_name(path) or '')
+            if key not in core or key in out:
+                continue
+            # A fork, or the repo's predecessor, may hold the package but not the release
+            _, origin = gitutil.git(path, 'remote', 'get-url', 'origin')
+            if org_repo_name(origin) == package_repo(key):
+                out[key] = (path, path)
+        return out
+
     def _check_tag(self) -> CheckResult:
         """
         Check the core packages against release tag self.tag.
 
-        A package is current when it was installed from that tag and the tag still points
-        at the commit it was built from. Editable installs are reported but not replaced,
-        and ~/repos is not checked.
+        A package with a clone (see _core_clones()) is current when it is an editable
+        install of that clone, at the tag's commit. Any other is current when it was
+        installed from the tag and the tag still points at the commit it was built from.
+        The other clones in ~/repos are not checked.
 
         Returns:
             The check result.
@@ -764,6 +822,8 @@ class PythonPackagesUpdater(Updater):
         result = CheckResult()
         installed = installed_packages()
         revisions = installed_git_revisions()
+        clones = self._core_clones(installed)
+        self._tag_clones = {}
         with ThreadPoolExecutor(max_workers=8) as pool:
             tag_shas = dict(zip(CORE_PACKAGES, pool.map(
                 lambda p: remote_tag_sha(repo_url(package_repo(p)), self.tag), CORE_PACKAGES)))
@@ -776,10 +836,9 @@ class PythonPackagesUpdater(Updater):
             item = UpdateItem(key=package, name=package, status=STATUS_UPDATE, available=self.tag,
                               installed=f'{version} ({rev})' if version and rev else version,
                               group=GROUP_PACKAGES, action='Install')
-            if local:
-                where = local.replace(os.path.expanduser('~'), '~', 1)
+            if local and key not in clones:
                 item.status, item.action = STATUS_INFO, ''
-                item.detail = f'editable install from {where}, not replaced: check out {self.tag} there'
+                item.detail = f'editable install from {tilde(local)}, not a git checkout, so not updated'
             elif not reachable:
                 item.status, item.action = STATUS_ERROR, ''
                 item.detail = f'could not reach {repo_url(package_repo(package))}'
@@ -787,6 +846,8 @@ class PythonPackagesUpdater(Updater):
             elif not sha:
                 item.status, item.action = STATUS_ERROR, ''
                 item.detail = f'{package_repo(package)} has no tag {self.tag}'
+            elif key in clones:
+                self._set_tag_clone(item, *clones[key], version, bool(local), sha)
             elif rev == self.tag and commit == sha:
                 item.status, item.action = STATUS_OK, ''
             elif not version:
@@ -795,9 +856,44 @@ class PythonPackagesUpdater(Updater):
             result.items.append(item)
         return result
 
+    def _set_tag_clone(self, item: UpdateItem, clone: str, source: str, version: str, editable: bool,
+                       sha: str) -> None:
+        """
+        Make an item install its package from a clone at release tag self.tag.
+
+        Args:
+            item: The package's item, with the status of an update.
+            clone: The clone's top folder.
+            source: The folder in it to pip install.
+            version: The installed version, or '' if not installed.
+            editable: Whether the package is already an editable install of the clone.
+            sha: The commit the tag points at.
+
+        Returns:
+            None.
+        """
+        _, head = gitutil.git(clone, 'rev-parse', 'HEAD')
+        _, branch = gitutil.git(clone, 'rev-parse', '--abbrev-ref', 'HEAD')
+        _, changes = gitutil.git(clone, 'status', '--porcelain', '--untracked-files=no')
+        if version:
+            item.installed = f'{version} ({head[:7] if branch == "HEAD" else branch})'
+        else:
+            item.status = STATUS_MISSING
+        where = tilde(clone)
+        if head != sha and changes:
+            item.status, item.action = STATUS_ERROR, ''
+            item.detail = (f"{where} has uncommitted changes, so {self.tag} can't be checked out there: "
+                           'commit or stash them')
+        elif head == sha and editable and not built_from_other_commit(version, sha):
+            item.status, item.action = STATUS_OK, ''
+        else:
+            self._tag_clones[item.name] = (clone, source, head != sha)
+            item.detail = (f'check out {self.tag} in {where}, then pip install -e' if head != sha else
+                           f'{where} is at {self.tag}: pip install -e from it')
+
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
-        Warn that installing a release builds the packages from source.
+        Warn that installing a release moves clones to the tag and builds from source.
 
         Args:
             items: The items about to be installed.
@@ -805,37 +901,99 @@ class PythonPackagesUpdater(Updater):
         Returns:
             Lines to show before the confirmation prompt.
         """
-        if self.tag:
-            return [f'The packages are built from release {self.tag} on GitHub; stretch4_body and '
-                    'stretch4_pyhesai_wrapper are compiled, which takes a while.']
-        return []
+        if not self.tag:
+            return []
+        notes = [f'The packages are built from release {self.tag}; stretch4_body and '
+                 'stretch4_pyhesai_wrapper are compiled, which takes a while.']
+        if any(self._tag_clones.get(i.name, ('', '', False))[2] for i in items):
+            notes.append(f'Clones are left at {self.tag} (a detached HEAD); their branches are kept.')
+        return notes
+
+    def _checkout_tag(self, clone: str, log: Log) -> bool:
+        """
+        Check out release tag self.tag in a clone, fetching it first.
+
+        Args:
+            clone: The clone's top folder.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if the clone is at the tag. One with uncommitted changes is left alone.
+        """
+        ok, changes = gitutil.git(clone, 'status', '--porcelain', '--untracked-files=no')
+        if not ok or changes:
+            # Changed since the check: the checkout would carry the changes over
+            log(f'{tilde(clone)} has uncommitted changes, so {self.tag} was not checked out: commit or stash them.')
+            return False
+        return all(run_command(['git', *cmd], log, cwd=clone, env=gitutil.GIT_ENV) for cmd in (
+            ['fetch', 'origin', 'tag', self.tag, '--no-tags'],
+            ['-c', 'advice.detachedHead=false', 'checkout', self.tag],
+            ['submodule', 'update', '--init', '--recursive']))
 
     def _apply_tag(self, items: list[UpdateItem], log: Log) -> bool:
         """
-        Install the given core packages from release tag self.tag.
+        Install the given core packages from release tag self.tag: from their clone with the
+        tag checked out (pip install -e), or else built from GitHub.
 
         Args:
             items: Items from the latest _check_tag() to install.
             log: Called with each line of progress output.
 
         Returns:
-            True if every package installed.
+            True if every package installed. When a checkout or install fails, the clones are
+            returned to where they were, so the next check doesn't take them for installed.
         """
         self._updated = set()
         packages = [i.name for i in items if i.group == GROUP_PACKAGES]
         if not packages:
             return True
-        # pip keeps an installed package whose version string matches the tag's build, so
-        # force the reinstall; --no-deps stops it reinstalling every dependency as well
-        requirements = [package_requirement(p, self.tag) for p in packages]
-        if not run_command([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', *requirements],
-                           log, env=pip_env()):
-            return False
-        # Add any dependency the tagged code needs; the packages themselves are now satisfied
-        if not run_command([sys.executable, '-m', 'pip', 'install', *packages], log, env=pip_env()):
+        moved: list[tuple[str, str]] = []
+        ok = True
+        for clone, _, checkout in (self._tag_clones[p] for p in packages if p in self._tag_clones):
+            if not checkout:
+                continue
+            _, branch = gitutil.git(clone, 'rev-parse', '--abbrev-ref', 'HEAD')
+            _, head = gitutil.git(clone, 'rev-parse', 'HEAD')
+            moved.append((clone, head if branch == 'HEAD' else branch))
+            ok = self._checkout_tag(clone, log)
+            if not ok:
+                break
+        if not (ok and self._pip_install_tag(packages, log)):
+            for clone, original in moved:
+                _, branch = gitutil.git(clone, 'rev-parse', '--abbrev-ref', 'HEAD')
+                if original in (branch, gitutil.git(clone, 'rev-parse', 'HEAD')[1]):
+                    continue
+                run_command(['git', '-c', 'advice.detachedHead=false', 'checkout', original], log, cwd=clone,
+                            env=gitutil.GIT_ENV)
+                run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=clone,
+                            env=gitutil.GIT_ENV)
             return False
         self._updated = {normalize(p) for p in packages}
         return self._run_after_update(log)
+
+    def _pip_install_tag(self, packages: list[str], log: Log) -> bool:
+        """
+        Pip install core packages of release tag self.tag, once their clones are at it.
+
+        Args:
+            packages: The packages to install.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if every package installed.
+        """
+        from_github = [p for p in packages if p not in self._tag_clones]
+        # pip keeps an installed package whose version string matches the tag's build, so
+        # force the reinstall; --no-deps stops it reinstalling every dependency as well
+        if from_github and not run_command(
+                [sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps',
+                 *(package_requirement(p, self.tag) for p in from_github)], log, env=pip_env()):
+            return False
+        # One resolver run for the clones, so pins on each other are met by the release rather
+        # than from PyPI. It also adds any dependency the packages built from GitHub need;
+        # those packages themselves are now satisfied
+        editable = [arg for p in packages if p in self._tag_clones for arg in ('-e', self._tag_clones[p][1])]
+        return run_command([sys.executable, '-m', 'pip', 'install', *from_github, *editable], log, env=pip_env())
 
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
         """

@@ -49,7 +49,7 @@ ROS 2 repos are cloned into the workspace's `src` folder rather than `~/repos`, 
 
 When `stretch4_body` is updated, you're asked whether to restart the Stretch Body Server (`stretch_body_server --restart`) so it runs the new code. When `stretch4_tray` is updated, you're asked whether to reset the tray to its new default configuration (`stretch_tray --factory_reset`, which backs up the current one). Both are asked before installing and run once the update succeeds; `--yes` answers yes. Neither is asked when the package is being installed for the first time.
 
-Flashing firmware stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
+Before flashing firmware, manually lower the lift all the way down and stow the wrist: the joints are not held in place while firmware is flashed. Flashing stops the robot server and starts it again afterwards. Keep the robot powered on until it finishes.
 
 ## Installing a release
 
@@ -64,12 +64,12 @@ This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also ta
 
 | Part | With `--tag` |
 |---|---|
-| Python packages | The core `hello-robot-stretch4-*` packages, `hello-robot-stretch4-install` included, are built from the tag on GitHub rather than installed from PyPI. `stretch4_body` and `stretch4_pyhesai_wrapper` are compiled, which takes a while. Editable installs are left alone, and `~/repos` and `~/stretch4_install` aren't changed |
+| Python packages | The core `hello-robot-stretch4-*` packages, `hello-robot-stretch4-install` included, are built from the tag on GitHub rather than installed from PyPI. A package with a clone (the one its editable install runs from, or one in `~/repos` or `~/stretch4_install`) is instead installed from that clone: the tag is checked out there, then it is installed with `pip install -e`. Your branches are kept. A clone with uncommitted changes is reported as a problem and left as it is until you commit or stash them. If an install fails, the clones are put back on the branch they were on. `stretch4_body` and `stretch4_pyhesai_wrapper` are compiled, which takes a while |
 | ROS 2 workspace | Each hello-robot repo in the `.repos` file is checked out at the tag, then the workspace is rebuilt. Third-party repos stay on their `.repos` branch |
 | Services | Installed from the scripts of the tagged `hello-robot-stretch4-install`, which the Python packages step installs first |
-| Firmware | Built from the tag of `~/repos/stretch_firmware_ii` with its `compile_and_upload.py`, then each board is verified and each stepper gets its calibration written back to flash, as `REx_firmware_updater` does. `stretch_firmware_ii` is private: without a clone in `~/repos`, the tag is ignored for firmware and the latest release binaries are used, with a warning |
+| Firmware | Built from the tag of `~/repos/stretch_firmware_ii` with its `compile_and_upload.py`, then each board is verified and each stepper gets its calibration written back to flash, as `REx_firmware_updater` does. Each board's version is compared with the one the tag builds, and a board already at that version isn't flashed. The PixArt J3 can't report its version, so it is always offered. `stretch_firmware_ii` is private: without a clone in `~/repos`, the tag is ignored for firmware and the latest release binaries are used, with a warning |
 
-To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, and repos at a release tag are checked out on their `.repos` branch again.
+To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, clones at a release tag are switched back to their default branch, pulled and reinstalled, and ROS 2 repos at a release tag are checked out on their `.repos` branch again.
 
 ## Services that are installed but not running
 
