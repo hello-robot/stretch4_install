@@ -8,7 +8,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 | `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it. Hello Robot's other ROS 2 repos can be cloned into its `src` folder |
 | `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
-| `stretch_update` | All of the above. Opens a GUI unless `--check`, `--auto_install`, `--tag` or `--list-tags` is given |
+| `stretch_update` | All of the above. Opens a GUI unless `--check`, `--auto_install`, `--tag`, `--undo_tag` or `--list-tags` is given |
 
 Install or update the tools with:
 
@@ -70,6 +70,19 @@ This runs every tool with `--auto_install --tag v2026.12.9_1`. Each tool also ta
 | Firmware | Built from the tag of `~/repos/stretch_firmware_ii` with its `compile_and_upload.py`, then each board is verified and each stepper gets its calibration written back to flash, as `REx_firmware_updater` does. Each board's version is compared with the one the tag builds, and a board already at that version isn't flashed. The PixArt J3 can't report its version, so it is always offered. `stretch_firmware_ii` is private: without a clone in `~/repos`, the tag is ignored for firmware and the latest release binaries are used, with a warning |
 
 To go back to the latest versions, run `stretch_update --auto_install`: packages built from a release are reinstalled from PyPI, clones at a release tag are switched back to their default branch, pulled and reinstalled, and ROS 2 repos at a release tag are checked out on their `.repos` branch again.
+
+To go back to what you had before the release instead, e.g. a feature branch you were working on and the firmware that went with it, run:
+
+```bash
+stretch_update --undo_tag                  # add --yes to restore without asking
+```
+
+Before `--tag` moves a repo, the branch or commit it was on is recorded in `~/.local/state/stretch4_install/before_tag.json`. `--undo_tag` checks it out again, in the ROS 2 workspace and in the clones of the Python packages, then rebuilds the workspace and reinstalls the packages from their clones (`pip install -e`). The firmware version of each board is recorded the same way before it is flashed, in `firmware_before_tag.json`, and `--undo_tag` flashes the release binary of that version, then verifies the board and writes a stepper's calibration back. After installing several releases in a row, it goes back to before the first. `stretch_update_python_packages`, `stretch_update_ros_workspace` and `stretch_update_firmware` also take `--undo_tag` on their own; add `--check` to only see what would be restored.
+
+* A repo you have moved off the release since is left as it is, and one with uncommitted changes is reported as a problem until you commit or stash them.
+* A board is only flashed if it is still at the release's firmware. Firmware without a release binary (a development build) is reported as a problem, and so is firmware the installed `stretch4_body` doesn't support: undo the Python packages first. The PixArt J3 can't report its version, so it is left as it is.
+* Services, repos that `--tag` cloned, and packages built from GitHub because they have no clone aren't undone. Use `stretch_update --auto_install` for those.
+* Only releases installed by a version with `--undo_tag` are recorded, and a release from before it was added doesn't have the option once it is installed. In that case check out your branch of `~/stretch4_install` first, or run `stretch_update --auto_install`.
 
 ## Services that are installed but not running
 

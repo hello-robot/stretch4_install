@@ -177,17 +177,20 @@ def stretch_update() -> int:
 
     --tag installs a release: each tool runs with --auto_install --tag. The Python
     packages go first, so stretch4_install itself is at the release before the other
-    tools run. --list-tags lists the releases.
+    tools run. --list-tags lists the releases. --undo_tag returns the repos and firmware --tag
+    changed to what they were, in the same order: the firmware from before a release may need
+    the stretch4_body from before it.
 
     Returns:
         Process exit status.
     """
     from stretch4_install.updaters import all_updaters
-    commands = [u.command for u in all_updaters()]
+    updaters = all_updaters()
+    commands = [u.command for u in updaters]
     parser = argparse.ArgumentParser(
         prog='stretch_update',
         description='Update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware. '
-                    'Opens a GUI unless --check, --auto_install, --tag or --list-tags is given.',
+                    'Opens a GUI unless --check, --auto_install, --tag, --undo_tag or --list-tags is given.',
         epilog='Each part can also be updated on its own with: ' + ', '.join(commands))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true', help='Run every tool with --check')
@@ -196,15 +199,18 @@ def stretch_update() -> int:
     mode.add_argument('--tag', metavar='TAG',
                       help='Install release TAG (e.g. v2026.12.9_1) instead of the latest versions: run every tool '
                            'with --auto_install --tag TAG. Run stretch_update --auto_install afterwards to go back '
-                           'to the latest')
+                           'to the latest, or --undo_tag to go back to what was there before')
+    mode.add_argument('--undo_tag', action='store_true',
+                      help='Undo --tag: return each repo it moved to the branch or commit it was on before, reinstall its '
+                           'Python package or rebuild the ROS 2 workspace, and flash the firmware each board had before')
     mode.add_argument('--list-tags', action='store_true', help='List the releases, newest first')
     parser.add_argument('-y', '--yes', action='store_true',
-                        help='With --auto_install or --tag, install without asking')
+                        help='With --auto_install, --tag or --undo_tag, go ahead without asking')
     parser.add_argument('--json', action='store_true', help='With --check, print one JSON list of every result')
     args = parser.parse_args()
 
-    if args.yes and not (args.auto_install or args.tag):
-        parser.error('--yes is only valid with --auto_install or --tag')
+    if args.yes and not (args.auto_install or args.tag or args.undo_tag):
+        parser.error('--yes is only valid with --auto_install, --tag or --undo_tag')
     if args.json and not args.check:
         parser.error('--json is only valid with --check')
 
@@ -217,6 +223,11 @@ def stretch_update() -> int:
         return code
     if args.auto_install:
         code, _ = _run_each(commands, ['--auto_install'] + (['--yes'] if args.yes else []))
+        return code
+    if args.undo_tag:
+        undo = [u.command for u in updaters if u.can_undo_tag]
+        code, _ = _run_each(undo, ['--auto_install', '--undo_tag'] + (['--yes'] if args.yes else []))
+        print('\nServices are not changed by --undo_tag.')
         return code
     if args.list_tags:
         return _list_tags()

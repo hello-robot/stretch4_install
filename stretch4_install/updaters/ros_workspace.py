@@ -6,7 +6,7 @@ workspace's src folder (stretch_update_python_packages leaves them out of ~/repo
 
 With --tag, each hello-robot repo in the .repos file is checked out at that release tag
 instead. A later run without --tag puts repos sitting at a release tag back on their
-.repos branch.
+.repos branch; --undo_tag puts them back where they were before the release (see tag_undo.py).
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from stretch4_install.paths import factory_os_dir
 from stretch4_install.releases import GITHUB_ORG, org_repo_name, remote_tag_sha, sort_tags
-from stretch4_install.updaters import gitutil
+from stretch4_install.updaters import gitutil, tag_undo
 from stretch4_install.updaters.base import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -143,6 +143,7 @@ class RosWorkspaceUpdater(Updater):
     name = 'ros_workspace'
     command = 'stretch_update_ros_workspace'
     title = 'ROS 2 Workspace'
+    can_undo_tag = True
     description = ('Create the Stretch ROS 2 workspace (~/ament_ws), or pull its repos, '
                    'install their dependencies and rebuild it. Hello Robot\'s other ROS 2 repos '
                    'can be cloned into it.')
@@ -182,12 +183,19 @@ class RosWorkspaceUpdater(Updater):
 
         A repo left at a release tag by --tag is reported as an update that checks out
         its .repos branch again. With a tag, checks the repos against that release
-        instead (see _check_tag()).
+        instead (see _check_tag()). With undo_tag, lists the repos to bring back from one.
 
         Returns:
             The check result.
         """
         result = CheckResult()
+        if self.undo_tag:
+            for path, record in self._undo_records().items():
+                item = UpdateItem(key=os.path.basename(path), name=os.path.basename(path), status=STATUS_INFO,
+                                  group=GROUP_REPOS, installed=record['tag'], needs_terminal=True)
+                tag_undo.describe(item, path, record, 'rebuild the workspace')
+                result.items.append(item)
+            return result
         if not os.path.isdir(self.src):
             result.items.append(UpdateItem(
                 key=WORKSPACE_KEY, name=self.ws, status=STATUS_MISSING, group=GROUP_WORKSPACE, action='Create',
@@ -245,6 +253,16 @@ class RosWorkspaceUpdater(Updater):
             result.warnings.append("Couldn't reach the remote of: " + ', '.join(unreachable))
             result.complete = False
         return result
+
+    def _undo_records(self) -> dict[str, dict]:
+        """
+        Where this workspace's repos were before --tag moved them to a release.
+
+        Returns:
+            A mapping from repo path to its record, as tag_undo.records() returns them.
+        """
+        src = os.path.realpath(self.src)
+        return {path: r for path, r in tag_undo.records(self.name).items() if os.path.dirname(path) == src}
 
     def _add_available(self, result: CheckResult, known: set[str]) -> None:
         """
@@ -358,7 +376,7 @@ class RosWorkspaceUpdater(Updater):
 
         Repos at a release tag are checked out on their .repos branch before the pull. With
         a tag, moves the repos to that release instead (see _apply_tag()), including right
-        after creating the workspace.
+        after creating the workspace. With undo_tag, returns them to where they were before.
 
         Args:
             items: Items from the latest check() to install.
@@ -367,6 +385,14 @@ class RosWorkspaceUpdater(Updater):
         Returns:
             True if every step succeeded.
         """
+        if self.undo_tag:
+            paths = {os.path.basename(p): p for p in self._undo_records()}
+            # Try every repo, even after one fails
+            returned = [tag_undo.restore(paths[i.name], log) for i in items]
+            if not all(returned):
+                log('Not rebuilding: a repo was not returned to where it was.')
+                return False
+            return self._rebuild_and_forget([paths[i.name] for i in items], log)
         if any(i.key == WORKSPACE_KEY for i in items):
             script = factory_os_dir() / 'stretch_create_ament_workspace.sh'
             cmd = ['bash', str(script), '-w', self.ws]
@@ -408,7 +434,26 @@ class RosWorkspaceUpdater(Updater):
         if not ok:
             log('Not rebuilding: a repo failed to update.')
             return False
-        return self.rebuild(log)
+        # Repos moved off a release have nothing left to undo
+        return self._rebuild_and_forget([os.path.join(self.src, i.name) for i in items if i.action == 'Checkout'], log)
+
+    def _rebuild_and_forget(self, paths: list[str], log: Log) -> bool:
+        """
+        Rebuild the workspace, then drop the --undo_tag records of repos no longer at a release.
+
+        Args:
+            paths: Those repos.
+            log: Called with each line of progress output.
+
+        Returns:
+            True if the rebuild succeeded. Otherwise the records are kept, so undoing again
+            retries it.
+        """
+        if not self.rebuild(log):
+            return False
+        for path in paths:
+            tag_undo.forget(path)
+        return True
 
     def _apply_tag(self, items: list[UpdateItem], log: Log) -> bool:
         """
@@ -432,6 +477,7 @@ class RosWorkspaceUpdater(Updater):
             elif item.action == 'Checkout':
                 ok &= run_command(['git', 'fetch', 'origin', 'tag', self.tag, '--no-tags'], log, cwd=path,
                                   env=gitutil.GIT_ENV)
+                tag_undo.record(path, self.tag, self.name, log)
                 ok &= run_command(['git', '-c', 'advice.detachedHead=false', 'checkout', self.tag], log, cwd=path,
                                   env=gitutil.GIT_ENV)
                 ok &= run_command(['git', 'submodule', 'update', '--init', '--recursive'], log, cwd=path,

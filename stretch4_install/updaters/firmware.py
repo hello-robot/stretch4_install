@@ -4,6 +4,9 @@ stretch_update_firmware: firmware of the robot's boards, flashed with REx_firmwa
 With --tag, the firmware is built from that release tag of ~/repos/stretch_firmware_ii
 and flashed by firmware_source.py. stretch_firmware_ii is private, so robots without a
 clone of it ignore the tag and check the latest release binaries instead.
+
+Before flashing with --tag, the version each board had is recorded (see tag_undo.py);
+--undo_tag flashes the release binary of that version again.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ from typing import Any
 
 from stretch4_install.paths import home_path
 from stretch4_install.releases import FIRMWARE_REPO, remote_tag_sha
-from stretch4_install.updaters import gitutil
+from stretch4_install.updaters import gitutil, tag_undo
 from stretch4_install.updaters.base import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -152,6 +155,26 @@ def installed_version(device: str) -> tuple[str | None, str | None]:
     return installed.config_info[device]['board_info']['firmware_version'], None
 
 
+def sketch_version(device: str, text: str) -> str:
+    """
+    Spell a firmware version as the release binaries are named, so versions compare as text.
+
+    Args:
+        device: The board.
+        text: Text holding its version, e.g. 'hello-pimu2.v0.1.39p13'.
+
+    Returns:
+        The version named after the board's sketch, e.g. 'hello_pimu2.v0.1.39p13', or '' if
+        the text has no version.
+    """
+    from stretch4_install.updaters.services import parse_firmware_version
+    parsed = parse_firmware_version(text)
+    if parsed is None:
+        return ''
+    protocol, major, minor, bugfix = parsed
+    return f'{SKETCHES[device]}.v{major}.{minor}.{bugfix}p{protocol}'
+
+
 def robot_hardware_present() -> bool:
     """
     Whether this computer is connected to robot boards.
@@ -196,6 +219,7 @@ class FirmwareUpdater(Updater):
     name = 'firmware'
     command = 'stretch_update_firmware'
     title = 'Firmware'
+    can_undo_tag = True
     description = ('Check the firmware of every board in the robot against the recommended release, and flash '
                    'the boards that need it with REx_firmware_updater. Checking does not stop the '
                    'stretch_body_server; flashing does.')
@@ -218,13 +242,16 @@ class FirmwareUpdater(Updater):
 
         With a tag and a clone of stretch_firmware_ii in ~/repos, compares each board with
         the firmware that tag builds instead (see _check_tag()). Without the clone, the
-        tag is ignored, with a warning.
+        tag is ignored, with a warning. With undo_tag, compares the boards a release was
+        flashed to with the firmware they had before (see _check_undo()).
 
         Returns:
             The check result.
         """
         result = CheckResult()
         self._repo = None
+        if self.undo_tag and not tag_undo.firmware_records():
+            return result
         if self.tag:
             repo = firmware_repo_dir()
             if gitutil.git(repo, 'rev-parse', '--git-dir')[0]:
@@ -242,6 +269,8 @@ class FirmwareUpdater(Updater):
             result.warnings.append(err)
             result.complete = False
             return result
+        if self.undo_tag:
+            return self._check_undo(installed, result)
         if self._repo:
             return self._check_tag(installed, result)
 
@@ -363,6 +392,74 @@ class FirmwareUpdater(Updater):
             result.items.append(item)
         return result
 
+    def _check_undo(self, installed: Any, result: CheckResult) -> CheckResult:
+        """
+        Compare each board a release was flashed to with the firmware it had before.
+
+        Only a board still at the release's firmware is flashed, and only with a version that
+        has a release binary and that the installed stretch4_body can talk to: otherwise it
+        could not be verified, nor a stepper get its calibration back.
+
+        Args:
+            installed: stretch4_body's FirmwareInstalled table of the boards.
+            result: The result so far, holding any warnings.
+
+        Returns:
+            The check result.
+        """
+        records = tag_undo.firmware_records()
+        published: dict[str, set[str]] = {}
+        try:
+            from stretch4_body.core.factory.firmware_available import FirmwareAvailable
+            with _quiet():
+                versions = FirmwareAvailable(use_devices()).versions
+            published = {d: {sketch_version(d, str(v)) for v in vs} for d, vs in versions.items()}
+        except Exception as e:
+            result.warnings.append(f"Couldn't look up the firmware release binaries: {e}")
+        # FirmwareAvailable doesn't raise when GitHub can't be reached: it finds nothing
+        reachable = any(published.values())
+
+        for device, (label, _) in DEVICES.items():
+            if device not in records:
+                continue
+            record = records[device]
+            before = record['version']
+            item = UpdateItem(key=device, name=label, status=STATUS_INFO, needs_terminal=True)
+            result.items.append(item)
+            if not installed.is_device_valid(device):
+                item.status, item.detail = STATUS_ERROR, 'not found or not responding'
+                continue
+            known = installed.is_version_known(device)
+            item.installed = installed.config_info[device]['board_info']['firmware_version'] if known else 'unknown'
+            current = sketch_version(device, item.installed)
+            if not before:
+                item.detail = (f"its version before {record['tag']} couldn't be read, so it is not known what to "
+                               'flash: left as it is')
+                continue
+            if current == before:
+                item.status = STATUS_OK
+                continue
+            if current not in record['flashed']:
+                item.detail = f'no longer at the firmware of {record["tag"]}: left as it is'
+                continue
+            item.available = before
+            protocol = before[before.rindex('p'):]
+            if not reachable:
+                item.status = STATUS_ERROR
+                item.detail = 'could not look up its release binary on GitHub'
+                result.complete = False
+            elif before not in published.get(device, set()):
+                item.status = STATUS_ERROR
+                item.detail = 'has no release binary (development firmware?): flash it from source'
+            elif not installed.is_protocol_supported(device, protocol):
+                item.status = STATUS_ERROR
+                item.detail = (f"protocol {protocol} is not supported by this stretch4_body: return that first "
+                               'with stretch_update_python_packages --undo_tag, and restart the stretch_body_server')
+            else:
+                item.status, item.action = STATUS_UPDATE, 'Flash'
+                item.detail = f'flash the version it had before {record["tag"]}'
+        return result
+
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
         Ask for the robot to be put in a safe pose, and warn that flashing stops the robot
@@ -386,6 +483,37 @@ class FirmwareUpdater(Updater):
     def apply(self, items: list[UpdateItem], log: Log) -> bool:
         """
         Flash the given boards with REx_firmware_updater, or from the release tag's source.
+
+        With a tag, the version each board has is recorded first, for --undo_tag. With
+        undo_tag, the release binary of that version is flashed instead.
+
+        Args:
+            items: The boards to flash.
+            log: Called with progress output.
+
+        Returns:
+            True if every board flashed and verified.
+        """
+        if self.undo_tag:
+            ok = run_command([sys.executable, '-m', 'stretch4_install.updaters.firmware_source', '--binaries',
+                              *[f'{i.key}={i.available}' for i in items]], log, interactive=True)
+        else:
+            if self.tag:
+                # Before flashing: flashing the ESP32 powers off the robot
+                for i in items:
+                    tag_undo.record_firmware(i.key, sketch_version(i.key, i.installed),
+                                             sketch_version(i.key, i.available), self.tag, log)
+            ok = self._flash(items, log)
+        if ok and not self.tag:
+            # At the firmware from before the release, or the latest: there is nothing left to undo
+            for i in items:
+                tag_undo.forget_firmware(i.key)
+        return ok
+
+    def _flash(self, items: list[UpdateItem], log: Log) -> bool:
+        """
+        Flash the given boards from the release tag's source when there is a clone of it, else
+        with REx_firmware_updater.
 
         Args:
             items: The boards to flash.

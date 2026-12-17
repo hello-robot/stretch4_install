@@ -10,7 +10,7 @@ Thank you for considering contributing to this repository. Stretch Install house
  * `stretch4_install/` - the Python package
    * `cli.py` - the console scripts (`stretch_install_new_*`, `stretch_update`, `stretch_update_*`)
    * `gui.py` - the `stretch_update` GUI
-   * `updaters/` - one module per `stretch_update_*` tool, sharing `base.py` for the `--check` / `--auto_install` / `--yes` / `--tag` command line
+   * `updaters/` - one module per `stretch_update_*` tool, sharing `base.py` for the `--check` / `--auto_install` / `--yes` / `--tag` command line; `tag_undo.py` records where repos were for `--undo_tag`
    * `releases.py` - release tags (`vYYYY.M.D_N`), shared by `stretch_update --tag` and `REx_create_git_release`
    * `scripts/stretch_install_new_*.sh` - the high level install scripts
    * `factory/` - subscripts and assets not meant to be run by the user. Shipped inside the package, so scripts locate them relative to themselves rather than in `~/stretch4_install`

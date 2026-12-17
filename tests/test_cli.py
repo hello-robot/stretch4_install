@@ -383,8 +383,49 @@ def test_stretch_update_list_tags(capsys: pytest.CaptureFixture) -> None:
         assert cli.stretch_update() == 1
 
 
+@pytest.mark.parametrize('yes', [[], ['--yes']])
+def test_stretch_update_undo_tag(yes: list[str]) -> None:
+    """
+    stretch_update --undo_tag runs the tools that can undo, the firmware after the Python packages
+    since it may need the stretch4_body from before the release.
+
+    Args:
+        yes: --yes, or nothing.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(sys, 'argv', ['stretch_update', '--undo_tag', *yes]), \
+            mock.patch.object(cli, '_run_each', return_value=(0, [])) as run_each:
+        assert cli.stretch_update() == 0
+    assert run_each.call_args.args == (['stretch_update_python_packages', 'stretch_update_ros_workspace',
+                                        'stretch_update_firmware'],
+                                       ['--auto_install', '--undo_tag', *yes])
+
+
+def test_tool_undo_tag(capsys: pytest.CaptureFixture) -> None:
+    """
+    A tool that can undo takes --undo_tag, but not with --tag; other tools don't have it.
+
+    Args:
+        capsys: Pytest's output capture.
+
+    Returns:
+        None.
+    """
+    updater = FakeUpdater([update_item()])
+    with pytest.raises(SystemExit):
+        run_cli(updater, ['--undo_tag'])
+    updater.can_undo_tag = True
+    with pytest.raises(SystemExit):
+        run_cli(updater, ['--undo_tag', '--tag', TAG])
+    assert run_cli(updater, ['--undo_tag', '--yes']) == 0
+    assert updater.undo_tag and updater.applied
+    assert 'Fake: restored.' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('argv', [['--tag', TAG, '--auto_install'], ['--list-tags', '--yes'],
-                                  ['--tag', TAG, '--list-tags']])
+                                  ['--tag', TAG, '--list-tags'], ['--tag', TAG, '--undo_tag']])
 def test_stretch_update_invalid_tag_flags(argv: list[str]) -> None:
     """
     --tag and --list-tags don't combine with other modes, and --list-tags doesn't take --yes.

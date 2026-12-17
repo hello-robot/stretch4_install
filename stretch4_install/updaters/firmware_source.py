@@ -11,14 +11,22 @@ answers, and reports the tag's firmware version, and a stepper gets its gains, e
 calibration and stepper type written back to flash. The stretch_body_server is stopped
 while flashing and started again afterwards, and the clone is returned to the branch or
 commit it was on.
+
+stretch_update_firmware --undo_tag flashes release binaries of given versions instead, with
+the same checks. REx_firmware_updater can't be used for it: --install_version asks which
+version to flash.
+
+    python3 -m stretch4_install.updaters.firmware_source --binaries DEVICE=VERSION...
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 from stretch4_install.updaters import gitutil
@@ -98,14 +106,14 @@ def post_flash_steps(targets: dict[str, Any]) -> Any:
     return steps
 
 
-def flash_board(repo: str, device: str, steps: Any) -> bool:
+def flash_board(device: str, steps: Any, upload: Callable[[str], bool]) -> bool:
     """
-    Build, upload and verify one board, in the order REx_firmware_updater uses.
+    Upload and verify one board, in the order REx_firmware_updater uses.
 
     Args:
-        repo: Path of the stretch_firmware_ii clone, at the release tag.
         device: The board, e.g. 'hello-motor-arm'.
         steps: The post_flash_steps() object.
+        upload: Uploads the new firmware to the board it is given; returns whether it did.
 
     Returns:
         True if the board flashed, came back at the target version and, for a stepper,
@@ -120,7 +128,7 @@ def flash_board(repo: str, device: str, steps: Any) -> bool:
     # Read before flashing: flash_stepper_calibration() writes it back
     steps.stepper_type = None
     steps.extract_stepper_type(device)
-    if subprocess.call([sys.executable, 'compile_and_upload.py', SKETCHES[device], f'/dev/{device}'], cwd=repo) != 0:
+    if not upload(device):
         return False
     if not steps.wait_on_return_to_bus(device):
         return False
@@ -129,6 +137,87 @@ def flash_board(repo: str, device: str, steps: Any) -> bool:
             and steps.verify_firmware_version(device)
             and steps.flash_stepper_calibration(device)
             and steps.wait_on_return_to_bus(device))
+
+
+def ready_to_flash(devices: list[str]) -> bool:
+    """
+    Check what flashing needs before anything is touched: arduino-cli, and the encoder
+    calibration YAML of every stepper, which is written back to its flash afterwards.
+
+    Args:
+        devices: The boards to flash.
+
+    Returns:
+        True if they can be flashed; otherwise the reason is printed.
+    """
+    from stretch4_body.core.factory import firmware_utils as fwu
+
+    for device in devices:
+        if SKETCHES[device] == STEPPER_SKETCH and not fwu.does_stepper_have_encoder_calibration_YAML(device):
+            print(f'No encoder calibration YAML for {device}: run REx_stepper_calibration_flash_to_YAML {device} '
+                  'first. Nothing was flashed.')
+            return False
+    if not fwu.check_arduino_cli_install(no_prompts=True):
+        print('arduino-cli is not set up, so the firmware cannot be flashed. Nothing was flashed.')
+        return False
+    return True
+
+
+def flash_boards(targets: dict[str, Any], source: str, upload: Callable[[str], bool]) -> bool:
+    """
+    Flash and verify boards one by one, with the stretch_body_server stopped meanwhile.
+
+    Args:
+        targets: Mapping from board to the FirmwareVersion to flash, in order.
+        source: Where the firmware comes from, for the messages.
+        upload: See flash_board().
+
+    Returns:
+        True if every board flashed and verified. Stops at the first board that fails.
+    """
+    from stretch4_body.utils import server_power
+
+    steps = post_flash_steps(targets)
+    # Flashing needs the boards' serial ports, which the server holds while it runs
+    stopped, was_running = server_power.stop_server_for_power_change(reason='flash the firmware', assume_yes=True)
+    if not stopped:
+        print('The stretch_body_server must be stopped to flash firmware. Nothing was flashed.')
+        return False
+    try:
+        for device, target in targets.items():
+            print(f'\n#### {device}: flashing {target.to_string()} {source} ####')
+            if not flash_board(device, steps, upload):
+                print(f'{device} did not flash and verify. Power cycle the robot and try again.')
+                return False
+    finally:
+        server_power.resume_server(was_running, assume_yes=True)
+    return True
+
+
+def flash_binaries(versions: dict[str, str]) -> bool:
+    """
+    Flash boards with the release binaries of given firmware versions.
+
+    Args:
+        versions: Mapping from board to version, spelled as its binary is named (e.g.
+            'hello_pimu2.v0.1.39p13').
+
+    Returns:
+        True if every board flashed and verified. Stops at the first board that fails.
+    """
+    from stretch4_body.core.factory import firmware_utils as fwu
+    from stretch4_body.core.factory.firmware_version import FirmwareVersion
+
+    def upload(device: str) -> bool:
+        return fwu.flash_firmware_update(device, versions[device], os.path.realpath(f'/dev/{device}'), False)
+
+    devices = [d for d in DEVICES if d in versions]  # REx_firmware_updater's order
+    if not ready_to_flash(devices):
+        return False
+    if not flash_boards({d: FirmwareVersion(versions[d]) for d in devices}, 'from its release binary', upload):
+        return False
+    print('\nFlashed ' + ', '.join(f'{d} with {versions[d]}' for d in devices) + '.')
+    return True
 
 
 def flash_from_tag(repo: str, tag: str, devices: list[str]) -> bool:
@@ -146,18 +235,14 @@ def flash_from_tag(repo: str, tag: str, devices: list[str]) -> bool:
     Returns:
         True if every board flashed and verified. Stops at the first board that fails.
     """
-    from stretch4_body.core.factory import firmware_utils as fwu
     from stretch4_body.core.factory.firmware_version import FirmwareVersion
-    from stretch4_body.utils import server_power
+
+    def upload(device: str) -> bool:
+        return subprocess.call([sys.executable, 'compile_and_upload.py', SKETCHES[device], f'/dev/{device}'],
+                               cwd=repo) == 0
 
     devices = [d for d in DEVICES if d in devices]  # REx_firmware_updater's order
-    for device in devices:
-        if SKETCHES[device] == STEPPER_SKETCH and not fwu.does_stepper_have_encoder_calibration_YAML(device):
-            print(f'No encoder calibration YAML for {device}: run REx_stepper_calibration_flash_to_YAML {device} '
-                  'first. Nothing was flashed.')
-            return False
-    if not fwu.check_arduino_cli_install(no_prompts=True):
-        print('arduino-cli is not set up, so the firmware cannot be built. Nothing was flashed.')
+    if not ready_to_flash(devices):
         return False
 
     original = checkout_tag(repo, tag)
@@ -172,21 +257,8 @@ def flash_from_tag(repo: str, tag: str, devices: list[str]) -> bool:
                 print(f'Could not read the firmware version of {SKETCHES[device]} at {tag}. Nothing was flashed.')
                 return False
             targets[device] = FirmwareVersion(version)
-        steps = post_flash_steps(targets)
-
-        # Flashing needs the boards' serial ports, which the server holds while it runs
-        stopped, was_running = server_power.stop_server_for_power_change(reason='flash the firmware', assume_yes=True)
-        if not stopped:
-            print('The stretch_body_server must be stopped to flash firmware. Nothing was flashed.')
+        if not flash_boards(targets, f'built from {tag}', upload):
             return False
-        try:
-            for device in devices:
-                print(f'\n#### {device}: flashing {targets[device].to_string()} built from {tag} ####')
-                if not flash_board(repo, device, steps):
-                    print(f'{device} did not flash and verify. Power cycle the robot and try again.')
-                    return False
-        finally:
-            server_power.resume_server(was_running, assume_yes=True)
     finally:
         restore_checkout(repo, original)
     print(f'\nFlashed {", ".join(devices)} with the firmware of {tag}.')
@@ -204,13 +276,24 @@ def main(argv: list[str] | None = None) -> int:
         Process exit status: 0 if every board flashed and verified, else 1.
     """
     parser = argparse.ArgumentParser(prog='python3 -m stretch4_install.updaters.firmware_source',
-                                     description='Flash firmware built from a release tag of stretch_firmware_ii.')
-    parser.add_argument('--repo', required=True, help='Path of the stretch_firmware_ii clone')
-    parser.add_argument('--tag', required=True, help='The release tag to build')
-    parser.add_argument('devices', nargs='+', choices=list(SKETCHES), metavar='DEVICE',
-                        help=f'Boards to flash: {", ".join(SKETCHES)}')
+                                     description='Flash firmware built from a release tag of stretch_firmware_ii, or '
+                                                 'release binaries.')
+    parser.add_argument('--repo', help='Path of the stretch_firmware_ii clone')
+    parser.add_argument('--tag', help='The release tag to build')
+    parser.add_argument('--binaries', action='store_true',
+                        help='Flash release binaries instead: each board is given as DEVICE=VERSION')
+    parser.add_argument('devices', nargs='+', metavar='DEVICE', help=f'Boards to flash: {", ".join(SKETCHES)}')
     args = parser.parse_args(argv)
+    if args.binaries == bool(args.repo and args.tag):
+        parser.error('give either --repo and --tag, or --binaries')
+    versions = dict(d.partition('=')[::2] for d in args.devices)
+    for device, version in versions.items():
+        if device not in SKETCHES or bool(version) != args.binaries:
+            parser.error(f'{device}: expected {"DEVICE=VERSION" if args.binaries else "DEVICE"}, with one of the '
+                         f'boards {", ".join(SKETCHES)}')
     try:
+        if args.binaries:
+            return 0 if flash_binaries(versions) else 1
         return 0 if flash_from_tag(args.repo, args.tag, args.devices) else 1
     except ImportError:
         print(BODY_MISSING)
