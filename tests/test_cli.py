@@ -249,7 +249,7 @@ def test_run_each_reports_worst_exit_code(codes: list[int], expected: int) -> No
         None.
     """
     commands = ['a', 'b', 'c', 'd']
-    with mock.patch('subprocess.call', side_effect=codes) as call:
+    with mock.patch('shutil.which', side_effect=lambda c: c), mock.patch('subprocess.call', side_effect=codes) as call:
         code, _ = cli._run_each(commands, ['--check'])
     assert code == expected
     assert [c.args[0][1:] for c in call.call_args_list] == [['--check']] * 4
@@ -264,7 +264,7 @@ def test_run_each_json_survives_a_crashed_tool() -> None:
     """
     good = mock.Mock(returncode=0, stdout=json.dumps({'command': 'a', 'exit_code': 0, 'items': []}), stderr='')
     bad = mock.Mock(returncode=1, stdout='', stderr='Traceback: boom')
-    with mock.patch('subprocess.run', side_effect=[good, bad]):
+    with mock.patch('shutil.which', side_effect=lambda c: c), mock.patch('subprocess.run', side_effect=[good, bad]):
         code, results = cli._run_each(['a', 'b'], ['--check', '--json'], capture_json=True)
     assert code == 1
     assert results[0]['command'] == 'a'
@@ -293,7 +293,7 @@ def test_stretch_update_runs_every_tool_in_order(argv: list[str], extra: list[st
         assert cli.stretch_update() == 0
     commands, passed = run_each.call_args.args[:2]
     assert commands == ['stretch_update_python_packages', 'stretch_update_ros_workspace',
-                        'stretch_update_services', 'stretch_update_firmware']
+                        'stretch_update_services', 'stretch_install_system', 'stretch_update_firmware']
     assert passed == extra
 
 
@@ -415,3 +415,28 @@ def test_tool_tag_is_set_before_check() -> None:
     assert updater.seen == TAG
     with pytest.raises(SystemExit):
         run_cli(FakeUpdater([ok_item()]), ['--check', '--tag', 'main'])
+
+
+@pytest.mark.parametrize('extra, capture_json, status', [
+    (['--check'], False, 1), (['--check', '--json'], True, 1), (['--auto_install', '--tag', TAG], False, 0),
+])
+def test_run_each_missing_tool(extra: list[str], capture_json: bool, status: int, capsys) -> None:
+    """
+    A tool that isn't installed fails the run without stopping it; a release from before the tool existed skips it.
+
+    Args:
+        extra: The arguments each tool gets.
+        capture_json: Whether the JSON output is collected.
+        status: The expected exit status.
+        capsys: Pytest's output capture.
+
+    Returns:
+        None.
+    """
+    with mock.patch.object(cli.shutil, 'which', side_effect=lambda c: None if c == 'missing' else '/bin/true'), \
+            mock.patch.object(cli.subprocess, 'call', return_value=0) as call, \
+            mock.patch.object(cli.subprocess, 'run', return_value=mock.Mock(stdout='{}', returncode=0)) as run:
+        code, results = cli._run_each(['missing', 'present'], extra, capture_json=capture_json)
+    assert code == status
+    assert (run if capture_json else call).call_count == 1
+    assert 'missing' in (str(results) if capture_json else capsys.readouterr().out)

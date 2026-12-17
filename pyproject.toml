@@ -24,6 +24,7 @@ Homepage = "https://github.com/hello-robot/stretch4_install"
 [project.scripts]
 stretch_install_new_robot = "stretch4_install.cli:stretch_install_new_robot"
 stretch_install_new_user = "stretch4_install.cli:stretch_install_new_user"
+stretch_install_system = "stretch4_install.cli:stretch_install_system"
 stretch_update = "stretch4_install.cli:stretch_update"
 stretch_update_python_packages = "stretch4_install.cli:stretch_update_python_packages"
 stretch_update_ros_workspace = "stretch4_install.cli:stretch_update_ros_workspace"
