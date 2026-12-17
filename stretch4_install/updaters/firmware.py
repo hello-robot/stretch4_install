@@ -62,6 +62,12 @@ VERSION_RE = re.compile(r'^#define\s+FIRMWARE_VERSION_HR\s+"([^"]+)"', re.M)
 BODY_MISSING = ('hello-robot-stretch4-body is not installed, so firmware cannot be checked. '
                 'Install it with stretch_update_python_packages.')
 
+LOWER_LIFT = ('Before you continue, manually lower the lift all the way down and stow the wrist: '
+              'the joints are not held in place while firmware is flashed.')
+
+# Fetching a release tag of stretch_firmware_ii
+FETCH_TIMEOUT_S = 120.0
+
 
 def use_devices(devices: list[str] | None = None) -> dict[str, bool]:
     """
@@ -295,9 +301,9 @@ class FirmwareUpdater(Updater):
         """
         Compare each board with the firmware release tag self.tag builds in self._repo.
 
-        The tag's versions are read from the clone when it already has the tag. Otherwise
-        the tag is looked up on the remote (nothing is fetched), and the boards are
-        flashed without knowing the version in advance.
+        A board already at the version the tag builds is not flashed again. When the clone
+        doesn't have the tag, its commit is fetched to read the versions from, without
+        creating the tag or touching the checkout.
 
         Args:
             installed: stretch4_body's FirmwareInstalled table of the boards.
@@ -308,7 +314,8 @@ class FirmwareUpdater(Updater):
         """
         from stretch4_install.updaters.services import parse_firmware_version
 
-        have_tag, _ = gitutil.git(self._repo, 'rev-parse', '--verify', '--quiet', f'refs/tags/{self.tag}^{{commit}}')
+        ref = f'refs/tags/{self.tag}'
+        have_tag, _ = gitutil.git(self._repo, 'rev-parse', '--verify', '--quiet', f'{ref}^{{commit}}')
         if not have_tag:
             _, origin = gitutil.git(self._repo, 'remote', 'get-url', 'origin')
             reachable, sha = remote_tag_sha(origin or 'origin', self.tag)
@@ -320,6 +327,14 @@ class FirmwareUpdater(Updater):
                 result.warnings.append(f'{FIRMWARE_REPO} has no tag {self.tag}.')
                 result.complete = False
                 return result
+            fetched, _ = gitutil.git(self._repo, 'fetch', '--no-tags', '--no-write-fetch-head',
+                                     '--no-recurse-submodules', 'origin', ref, timeout=FETCH_TIMEOUT_S)
+            if not fetched:
+                result.warnings.append(f'Could not fetch {self.tag} into ~/repos/{FIRMWARE_REPO} to read its '
+                                       'firmware versions.')
+                result.complete = False
+                return result
+            ref = sha
 
         for device, (label, _) in DEVICES.items():
             item = UpdateItem(key=device, name=label, status=STATUS_UPDATE, needs_terminal=True, action='Flash',
@@ -333,20 +348,25 @@ class FirmwareUpdater(Updater):
                 item.installed = installed.config_info[device]['board_info']['firmware_version']
             else:
                 item.installed = 'unknown'
-            target = source_firmware_version(self._repo, self.tag, SKETCHES[device]) if have_tag else None
+            target = source_firmware_version(self._repo, ref, SKETCHES[device])
             if target is None:
-                item.detail = f'built from {FIRMWARE_REPO} {self.tag}; its version is read when flashing'
-            else:
-                item.available = f'{target} ({self.tag})'
-                current = parse_firmware_version(item.installed)
-                if current is not None and current == parse_firmware_version(target):
-                    item.status, item.action = STATUS_OK, ''
+                item.status, item.action = STATUS_ERROR, ''
+                item.detail = f'could not read the firmware version of {SKETCHES[device]} at {self.tag}'
+                result.items.append(item)
+                continue
+            item.available = f'{target} ({self.tag})'
+            current = parse_firmware_version(item.installed)
+            if current is None:
+                item.detail = "this board's version can't be read to compare, so it is flashed to be sure"
+            elif current == parse_firmware_version(target):
+                item.status, item.action = STATUS_OK, ''
             result.items.append(item)
         return result
 
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
-        Warn that flashing stops the robot server and must not be interrupted.
+        Ask for the robot to be put in a safe pose, and warn that flashing stops the robot
+        server and must not be interrupted.
 
         Args:
             items: The boards about to be flashed.
@@ -354,11 +374,12 @@ class FirmwareUpdater(Updater):
         Returns:
             Lines to show before the confirmation prompt.
         """
-        notes = ['Flashing stops the stretch_body_server, and starts it again afterwards.',
+        notes = [LOWER_LIFT,
+                 'Flashing stops the stretch_body_server, and starts it again afterwards.',
                  'Keep the robot powered on and do not unplug it until flashing finishes.']
         if self._repo:
             where = self._repo.replace(os.path.expanduser('~'), '~', 1)
-            notes.insert(0, f'The firmware is built from {where} at {self.tag} with compile_and_upload.py '
+            notes.insert(1, f'The firmware is built from {where} at {self.tag} with compile_and_upload.py '
                             '(the checkout is restored afterwards).')
         return notes
 

@@ -1,8 +1,10 @@
 """Tests of stretch_update_firmware, with the stretch4_body firmware tools replaced by fakes."""
 
 import functools
+import subprocess
 import sys
 import types
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -324,7 +326,7 @@ SOURCE_VERSIONS = {'hello_pimu2': 'hello-pimu2.v0.1.13p13', 'hello_stepper2': 'h
 
 
 def run_tag_check(installed: FakeInstalled, clone: bool = True, local_tag: bool = True,
-                  remote: tuple[bool, str] = (True, 'tagsha')):
+                  remote: tuple[bool, str] = (True, 'tagsha'), fetched: bool = True):
     """
     Run the firmware check with a tag.
 
@@ -333,17 +335,20 @@ def run_tag_check(installed: FakeInstalled, clone: bool = True, local_tag: bool 
         clone: Whether ~/repos/stretch_firmware_ii is a clone.
         local_tag: Whether the clone already has the tag.
         remote: What looking the tag up on the clone's remote returns.
+        fetched: Whether fetching the tag's commit works.
 
     Returns:
         A tuple of the updater and its check result.
     """
-    def git(repo: str, *cmd: str) -> tuple[bool, str]:
+    def git(repo: str, *cmd: str, **_: object) -> tuple[bool, str]:
         if cmd[:2] == ('rev-parse', '--git-dir'):
             return clone, '.git'
         if cmd[:2] == ('rev-parse', '--verify'):
             return local_tag, 'tagsha' if local_tag else ''
         if cmd[:2] == ('remote', 'get-url'):
             return True, 'git@github.com:hello-robot/stretch_firmware_ii.git'
+        if cmd[0] == 'fetch':
+            return fetched, ''
         raise AssertionError(cmd)
 
     updater = FirmwareUpdater()
@@ -397,23 +402,79 @@ def test_tag_check_compares_with_the_source() -> None:
     assert items['hello-motor-arm'].status == STATUS_ERROR   # Not found
 
 
-def test_tag_not_fetched_is_looked_up_on_the_remote() -> None:
+def test_tag_not_fetched_is_still_compared() -> None:
     """
-    A tag the clone doesn't have yet is looked up on its remote; the boards are flashed without a
-    known version. A missing tag or unreachable remote fails the check.
+    A tag the clone doesn't have yet is fetched to compare versions, so a board already at the
+    tag's version isn't flashed. A missing tag, unreachable remote or failed fetch fails the check.
 
     Returns:
         None.
     """
-    installed = FakeInstalled({'hello-power-periph': 'hello_pimu2_v0.1.13p13'})
+    installed = FakeInstalled({'hello-power-periph': 'hello_pimu2_v0.1.12p13',
+                               'hello-motor-lift': 'hello-stepper2.v0.1.8p8'})
     _, result = run_tag_check(installed, local_tag=False)
-    pimu = next(i for i in result.items if i.key == 'hello-power-periph')
-    assert (pimu.status, pimu.available) == (STATUS_UPDATE, TAG)
-    assert 'read when flashing' in pimu.detail
+    items = {i.key: i for i in result.items}
+    assert (items['hello-power-periph'].status, items['hello-power-periph'].available) == \
+        (STATUS_UPDATE, f'hello-pimu2.v0.1.13p13 ({TAG})')
+    assert (items['hello-motor-lift'].status, items['hello-motor-lift'].action) == (STATUS_OK, '')
 
-    for remote in ((True, ''), (False, '')):
-        _, result = run_tag_check(installed, local_tag=False, remote=remote)
+    for kwargs in ({'remote': (True, '')}, {'remote': (False, '')}, {'fetched': False}):
+        _, result = run_tag_check(installed, local_tag=False, **kwargs)
         assert not result.items and result.exit_code() == EXIT_FAILED
+
+
+def test_tag_versions_are_read_without_changing_the_clone(tmp_path: Path) -> None:
+    """
+    With real repos, the versions of a tag only the remote has are read without creating the tag
+    or moving the clone.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    def git(repo: Path, *args: str) -> str:
+        return subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t', *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    remote, clone = tmp_path / 'remote', tmp_path / 'clone'
+    remote.mkdir()
+    git(remote, 'init', '-q', '-b', 'develop')
+    git(remote, 'commit', '-qm', 'one', '--allow-empty')
+    git(tmp_path, 'clone', '-q', str(remote), str(clone))
+    for sketch, version in SOURCE_VERSIONS.items():
+        (remote / 'arduino' / sketch).mkdir(parents=True)
+        (remote / 'arduino' / sketch / 'Common.h').write_text(f'#define FIRMWARE_VERSION_HR "{version}"\n')
+    git(remote, 'add', '.')
+    git(remote, 'commit', '-qm', 'two')
+    git(remote, 'tag', '-a', TAG, '-m', 'release')
+    head = git(clone, 'rev-parse', 'HEAD')
+
+    updater = FirmwareUpdater()
+    updater.tag = TAG
+    installed = FakeInstalled({'hello-motor-lift': 'hello-stepper2.v0.1.8p8',
+                               'hello-motor-arm': 'hello-stepper2.v0.1.7p8'})
+    with mock.patch.object(firmware, 'firmware_repo_dir', return_value=str(clone)), \
+            mock.patch.object(firmware, 'robot_hardware_present', return_value=True), \
+            mock.patch.object(firmware, 'read_installed', return_value=(installed, None)):
+        items = {i.key: i for i in updater.check().items}
+    assert items['hello-motor-lift'].status == STATUS_OK
+    assert items['hello-motor-arm'].available == f'hello-stepper2.v0.1.8p8 ({TAG})'
+    assert git(clone, 'tag') == '' and git(clone, 'rev-parse', 'HEAD') == head
+
+
+def test_install_notes_say_to_lower_the_lift() -> None:
+    """
+    Before any flashing, with or without a tag, the first note says to lower the lift and stow the wrist.
+
+    Returns:
+        None.
+    """
+    tagged, _ = run_tag_check(FakeInstalled({'hello-motor-lift': 'hello-stepper2.v0.1.7p8'}))
+    for updater in (FirmwareUpdater(), tagged):
+        note = updater.install_notes([])[0]
+        assert 'lower the lift' in note and 'stow the wrist' in note
 
 
 def test_tag_apply_flashes_from_the_source() -> None:
