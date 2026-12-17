@@ -72,6 +72,7 @@ CORE_PACKAGES = (
     'hello-robot-stretch4-pyhesai-wrapper',
     'hello-robot-stretch4-tray',
     'hello-robot-stretch4-install',
+    'hello-robot-stretch4-docking'
 )
 
 # Package -> (command offered once it is updated, what the command does)
