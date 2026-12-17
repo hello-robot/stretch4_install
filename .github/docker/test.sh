@@ -125,6 +125,10 @@ run_test "Stretch Body Server service installed" \
 run_test "Stretch Tray service installed" \
     "$DOCKER_CMD run --rm $IMAGE_NAME test -f /home/hello-robot/.config/systemd/user/stretch_tray.service"
 
+# Test 15: Check if the Wi-Fi setup service is installed
+run_test "Wi-Fi setup service installed" \
+    "$DOCKER_CMD run --rm $IMAGE_NAME test -f /etc/systemd/system/stretch-wifi-setup.service -a -f /usr/local/lib/stretch-wifi-setup/stretch_wifi_setup.py"
+
 echo ""
 echo "========================================"
 echo "Test Summary"

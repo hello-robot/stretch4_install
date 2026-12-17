@@ -5,6 +5,9 @@
 # (e.g. PTC to the lidars, apt, WebRTC) are allowed by ufw's connection tracking,
 # and loopback, DHCP and mDNS (<hostname>.local) are allowed by ufw's built-in rules.
 #
+# The Wi-Fi setup access point isn't covered here: while it runs, stretch_wifi_setup.py adds rules
+# ahead of these that let its clients reach the setup page only.
+#
 # Safe to re-run: ufw skips rules that already exist, and existing rules are kept.
 set -e
 
