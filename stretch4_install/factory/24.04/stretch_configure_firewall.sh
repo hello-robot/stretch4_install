@@ -35,6 +35,8 @@ SSH_PORT="22"
 ZENOH_ROUTER_PORT="7447"            # ROS 2 rmw_zenoh router (rmw_zenohd)
 BODY_SERVER_ZMQ_PORTS="23114:23116" # Stretch Body Server admin/command/status. Only listen
                                     # when robot.server.enable_network_access is set.
+SENSOR_SERVER_ZMQ_PORT="23117"      # stretch_sensor_server, synced cameras/lidars for remote SensorClients.
+                                    # Uses the same enable_network_access setting.
 WEB_TELEOP_HTTP_PORT="80"
 WEB_TELEOP_HTTPS_PORT="443"
 RDP_PORTS="3389:3390"               # GNOME Remote Desktop: Remote Login on 3389, Desktop Sharing
@@ -108,6 +110,9 @@ sudo ufw allow "$ZENOH_ROUTER_PORT/tcp" comment 'Stretch: ROS 2 Zenoh router' > 
 
 echo "Allow Stretch Body Server ZMQ ($BODY_SERVER_ZMQ_PORTS/tcp)"
 sudo ufw allow "$BODY_SERVER_ZMQ_PORTS/tcp" comment 'Stretch: Body Server ZMQ' > /dev/null
+
+echo "Allow Stretch Sensor Server ZMQ ($SENSOR_SERVER_ZMQ_PORT/tcp)"
+sudo ufw allow "$SENSOR_SERVER_ZMQ_PORT/tcp" comment 'Stretch: Sensor Server ZMQ' > /dev/null
 
 echo "Allow web teleop ($WEB_TELEOP_HTTP_PORT/tcp, $WEB_TELEOP_HTTPS_PORT/tcp)"
 sudo ufw allow "$WEB_TELEOP_HTTP_PORT/tcp" comment 'Stretch: web teleop HTTP' > /dev/null
