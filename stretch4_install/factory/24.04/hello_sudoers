@@ -1,3 +1,6 @@
 ALL ALL=(ALL) NOPASSWD: /sbin/shutdown
 
 %users ALL=(ALL) NOPASSWD: /usr/bin/powerprofilesctl
+
+# Read-only: lets stretch_install_system --check compare the firewall with what the robot needs
+%users ALL=(root) NOPASSWD: /usr/sbin/ufw show added

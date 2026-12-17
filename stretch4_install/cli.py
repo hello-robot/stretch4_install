@@ -47,6 +47,17 @@ def stretch_install_new_user() -> int:
     return _run_script('stretch_install_new_user.sh')
 
 
+def stretch_install_system() -> int:
+    """
+    Entry point of stretch_install_system: check and fix the computer's setup for the robot.
+
+    Returns:
+        Process exit status.
+    """
+    from stretch4_install.updaters.system import main
+    return main()
+
+
 def stretch_update_python_packages() -> int:
     """
     Entry point of stretch_update_python_packages.
@@ -93,7 +104,7 @@ def stretch_update_services() -> int:
 
 def _run_each(commands: list[str], extra: list[str], capture_json: bool = False) -> tuple[int, list[dict]]:
     """
-    Run each stretch_update_* tool in a separate process, in order.
+    Run each of stretch_update's tools in a separate process, in order.
 
     Separate processes let each tool run with whatever the previous one installed,
     e.g. a newer stretch4_body before the firmware check.
@@ -109,7 +120,21 @@ def _run_each(commands: list[str], extra: list[str], capture_json: bool = False)
     """
     worst, results = 0, []
     for command in commands:
-        exe = shutil.which(command) or command
+        exe = shutil.which(command)
+        if exe is None:
+            # Looked up here, since the Python packages step can replace the tools
+            if '--tag' in extra:
+                print(f'\n{command} is not part of this release: skipped.', flush=True)
+                continue
+            problem = (f'{command} not found. Reinstall the update tools: '
+                       'python3 -m pip install -U hello-robot-stretch4-install')
+            if capture_json:
+                results.append({'command': command, 'exit_code': 1, 'items': [], 'complete': False,
+                                'warnings': [problem]})
+            else:
+                print(f'\n{problem}', flush=True)
+            worst = 1
+            continue
         if capture_json:
             res = subprocess.run([exe, *extra], capture_output=True, text=True)
             try:
@@ -173,7 +198,7 @@ def _check_tag_exists(tag: str) -> str | None:
 def stretch_update() -> int:
     """
     Entry point of stretch_update: a GUI for every update, or --auto_install / --check
-    to run all the stretch_update_* tools from the terminal.
+    to run all the stretch_update_* tools and stretch_install_system from the terminal.
 
     --tag installs a release: each tool runs with --auto_install --tag. The Python
     packages go first, so stretch4_install itself is at the release before the other
@@ -186,7 +211,8 @@ def stretch_update() -> int:
     commands = [u.command for u in all_updaters()]
     parser = argparse.ArgumentParser(
         prog='stretch_update',
-        description='Update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware. '
+        description='Update the Stretch 4 software: Python packages, the ROS 2 workspace, services and firmware, and '
+                    'repair the computer\'s setup. '
                     'Opens a GUI unless --check, --auto_install, --tag or --list-tags is given.',
         epilog='Each part can also be updated on its own with: ' + ', '.join(commands))
     mode = parser.add_mutually_exclusive_group()

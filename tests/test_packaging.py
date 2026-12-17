@@ -17,6 +17,7 @@ REPO_ROOT = PACKAGE_DIR.parent
 EXPECTED_SCRIPTS = {
     'stretch_install_new_robot',
     'stretch_install_new_user',
+    'stretch_install_system',
     'stretch_update',
     'stretch_update_python_packages',
     'stretch_update_ros_workspace',
