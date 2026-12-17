@@ -6,7 +6,7 @@ The `hello-robot-stretch4-install` package provides one tool for each part of St
 |---|---|
 | `stretch_update_python_packages` | The Stretch 4 Python packages (`hello-robot-stretch4-*`, `hello-robot-stretch4-install` itself included) from PyPI, and pulls the git repos in `~/repos`, the `~/stretch4_install` clone and the clones that editable installs run from |
 | `stretch_update_ros_workspace` | The ROS 2 workspace (`~/ament_ws`): creates it, or pulls its repos and rebuilds it. Hello Robot's other ROS 2 repos can be cloned into its `src` folder |
-| `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration |
+| `stretch_update_services` | The Stretch Body Server daemon, the Stretch tray, the ROS 2 zenoh router, lidar PTP time sync, the [Wi-Fi setup access point](./wifi_setup.md) and the robot power configuration |
 | `stretch_update_firmware` | The firmware of every board in the robot, flashed with `REx_firmware_updater` |
 | `stretch_update` | All of the above. Opens a GUI unless `--check`, `--auto_install`, `--tag` or `--list-tags` is given |
 
@@ -75,7 +75,7 @@ To go back to the latest versions, run `stretch_update --auto_install`: packages
 
 When a service is installed and enabled but not running (stopped, or failed after repeated crashes), `stretch_update_services --check` and `stretch_system_check` warn about it and show the command that starts it. Running `stretch_update_services` asks to start it, and starts it again instead of reinstalling it. The Stretch tray runs only in a desktop session, so a stopped tray is not flagged when you are connected only over SSH.
 
-If a service stops again right after it starts, see why with `systemctl --user status <unit>` for the Stretch Body Server daemon and the tray, `systemctl status <unit>` for the zenoh router, or `REx_ptp_manager --status` for lidar PTP time sync.
+If a service stops again right after it starts, see why with `systemctl --user status <unit>` for the Stretch Body Server daemon and the tray, `systemctl status <unit>` for the zenoh router and the Wi-Fi setup access point, or `REx_ptp_manager --status` for lidar PTP time sync.
 
 ## Power configuration and power board firmware
 

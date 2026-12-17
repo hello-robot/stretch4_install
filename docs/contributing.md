@@ -21,6 +21,7 @@ Thank you for considering contributing to this repository. Stretch Install house
        * `stretch_install_*.sh` - helper scripts that install a specific set of packages
        * `stretch_create_*_workspace.sh` - creates a ROS/ROS2 workspace
        * `stretch_ros*.repos` - the ROS packages that are included and compiled in the ROS workspace by the `stretch_create_*_workspace.sh` script
+       * `wifi_setup/` - the [Wi-Fi setup](./wifi_setup.md) service and its page, which `stretch_install_wifi_setup.sh` copies to `/usr/local/lib/stretch-wifi-setup`
        * `hello_robot_*.desktop` - autostarts programs to run when the robot boots up
      * `<>.04/` - Ubuntu <>.04 software install related subscripts/assets. Similar in layout to 24.04/
  * `tests/` - unit tests; they change nothing on the computer. Run them with `uvx --with-editable . pytest tests` (or `python3 -m pytest tests` where pytest is installed)

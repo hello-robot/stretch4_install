@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<!-- The page of stretch_wifi_setup.py. Phones open it without internet access, so everything is in this file.
+     Over HTTP it only shows the welcome section, which leads to this same page over HTTPS. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Connect Stretch to Wi-Fi</title>
+<style>
+  :root {
+    --page: #f3f4f5; --card: #fff; --text: #1b1f23; --muted: #5d666f; --line: #e0e3e6;
+    --accent: #0b6bcb; --on-accent: #fff; --error: #a3231b; --error-page: #fdecea;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #121416; --card: #1d2023; --text: #eceef0; --muted: #a0a8b0; --line: #33383d;
+      --accent: #6cb2f7; --on-accent: #0c1a28; --error: #ffb4ab; --error-page: #40201d;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: var(--page); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 440px; margin: 0 auto; padding: 28px 16px 40px; }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0 0 6px; }
+  p { margin: 0 0 16px; }
+  .muted { color: var(--muted); }
+  .name { overflow-wrap: anywhere; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .padded { padding: 20px; }
+  .error { background: var(--error-page); color: var(--error); border-radius: 12px; padding: 12px 16px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li + li { border-top: 1px solid var(--line); }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:disabled { cursor: default; opacity: .7; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: -3px; }
+  .network { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 10px 16px;
+             border: 0; background: none; text-align: left; }
+  .network .name { flex: 1; min-width: 0; }
+  .network small { display: block; color: var(--muted); }
+  .network svg { flex: none; width: 20px; height: 20px; fill: currentColor; }
+  .off { opacity: .22; }
+  .primary, .secondary { width: 100%; min-height: 48px; border-radius: 10px; padding: 10px 16px; font-weight: 600; }
+  .primary { border: 0; background: var(--accent); color: var(--on-accent); }
+  a.primary { display: block; text-align: center; text-decoration: none; line-height: 28px; }
+  .steps { margin: 0 0 20px; }
+  .steps li { padding: 10px 0; }
+  .secondary { border: 1px solid var(--line); background: none; margin-top: 12px; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  .field { margin-bottom: 16px; }
+  .field input { width: 100%; min-height: 48px; padding: 10px 12px; font: inherit; color: inherit;
+                 background: var(--page); border: 1px solid var(--muted); border-radius: 10px; }
+  .check { display: flex; align-items: center; gap: 10px; font-weight: 400; margin: 0 0 20px; min-height: 28px; }
+  .check input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+  .spinner { width: 32px; height: 32px; border: 3px solid var(--line); border-top-color: var(--accent);
+             border-radius: 50%; animation: spin 1s linear infinite; margin-bottom: 16px; }
+  @keyframes spin { to { transform: rotate(1turn); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
+</style>
+</head>
+<body>
+<main>
+  <section id="welcome" hidden>
+    <h1>Connect Stretch to Wi-Fi</h1>
+    <p class="error" id="welcome-error" role="alert" hidden></p>
+    <div class="card padded">
+      <p>The next page is encrypted, so nobody nearby can read your Wi-Fi password.</p>
+      <p><b>Your browser will show a warning</b>, because Stretch made the certificate itself. Here that is expected:</p>
+      <ul class="steps">
+        <li><b>iPhone, Mac:</b> Show Details, then visit this website</li>
+        <li><b>Others:</b> Advanced, then Proceed or Continue</li>
+      </ul>
+      <a class="primary" id="continue" href="https://10.41.0.1/">Continue</a>
+    </div>
+    <p class="muted" style="margin-top:12px"><small>If it doesn't open, stay on this Wi-Fi network and go to
+      <b>https://10.41.0.1</b> in Safari or Chrome.</small></p>
+  </section>
+
+  <section id="list" hidden>
+    <h1>Connect Stretch to Wi-Fi</h1>
+    <p class="muted">Choose the network Stretch should use.</p>
+    <p class="error" id="list-error" role="alert" hidden></p>
+    <div class="card"><ul id="networks"></ul></div>
+    <button class="secondary" id="rescan">Scan again</button>
+    <p class="muted" style="margin-top:8px"><small>Scanning turns this Wi-Fi network off for about 20 seconds.
+      You may have to join it again.</small></p>
+  </section>
+
+  <section id="join" hidden>
+    <h1 class="name" id="join-title"></h1>
+    <p class="muted" id="join-hint"></p>
+    <p class="error" id="join-error" role="alert" hidden></p>
+    <form class="card padded" id="form">
+      <div class="field" id="ssid-field">
+        <label for="ssid">Network name</label>
+        <input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+      </div>
+      <div id="password-fields">
+        <div class="field" style="margin-bottom:12px">
+          <label for="password">Password</label>
+          <input id="password" type="password" maxlength="128" autocomplete="off" autocapitalize="none"
+                 autocorrect="off" spellcheck="false">
+        </div>
+        <label class="check"><input type="checkbox" id="show"> Show password</label>
+      </div>
+      <button class="primary" id="connect">Connect</button>
+      <button class="secondary" id="back" type="button">Back</button>
+    </form>
+  </section>
+
+  <section id="progress" hidden aria-live="polite">
+    <div class="card padded">
+      <div class="spinner"></div>
+      <h1 class="name" id="progress-title"></h1>
+      <div id="progress-connect">
+        <p>This Wi-Fi network (<b class="name" data-ap></b>) is turning off now.</p>
+        <p><b>If it stays off,</b> Stretch is connected. Join <b class="name" id="target"></b> on this device to
+          reach Stretch at <b class="name" id="host"></b>.</p>
+        <p style="margin:0"><b>If it comes back</b> within about two minutes, connecting failed. Join it again to see
+          why.</p>
+      </div>
+      <p id="progress-rescan" style="margin:0">This Wi-Fi network (<b class="name" data-ap></b>) is off for about 20
+        seconds. If this page doesn't update, join it again.</p>
+    </div>
+  </section>
+</main>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let state = {networks: []};
+let chosen = null;              // The network being joined, or null when its name is typed in
+
+function show(section) {
+  for (const id of ['welcome', 'list', 'join', 'progress']) $(id).hidden = id !== section;
+  scrollTo(0, 0);
+}
+
+function setError(id, message) {
+  $(id).textContent = message || '';
+  $(id).hidden = !message;
+}
+
+async function api(path, body) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), 5000);
+  try {
+    const options = {signal: abort.signal, cache: 'no-store'};
+    if (body) Object.assign(options, {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                      body: JSON.stringify(body)});
+    const reply = await fetch(path, options);
+    return {ok: reply.ok, data: await reply.json()};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function icon(paths) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [d, off] of paths) {
+    const path = document.createElementNS(svg.namespaceURI, 'path');
+    path.setAttribute('d', d);
+    if (off) path.setAttribute('class', 'off');
+    svg.append(path);
+  }
+  return svg;
+}
+
+const BARS = ['M1 14h3v4H1z', 'M6 10h3v8H6z', 'M11 6h3v12h-3z', 'M16 2h3v16h-3z'];
+const LOCK = 'M10 2a4 4 0 0 0-4 4v3H5v9h10V9h-1V6a4 4 0 0 0-4-4zm-2 7V6a2 2 0 1 1 4 0v3z';
+
+// Network names are whatever people nearby broadcast: only ever set them as textContent
+function networkRow(title, note, onclick, icons) {
+  const button = document.createElement('button');
+  button.className = 'network';
+  button.disabled = !onclick;
+  button.onclick = onclick;
+  const name = document.createElement('span');
+  name.className = 'name';
+  name.textContent = title;
+  if (note) {
+    const small = document.createElement('small');
+    small.textContent = note;
+    name.append(small);
+  }
+  button.append(name, ...icons);
+  const row = document.createElement('li');
+  row.append(button);
+  return row;
+}
+
+function failure() {
+  return state.error && `Could not connect to ${state.error.ssid}. ${state.error.message}`;
+}
+
+function renderList() {
+  $('networks').replaceChildren(
+    ...state.networks.map(n => networkRow(
+      n.ssid,
+      {open: 'No password', unsupported: 'Needs more than a password. Set it up from the desktop of Stretch.'}[n.security],
+      n.security === 'unsupported' ? null : () => openJoin(n),
+      [...(n.security === 'open' ? [] : [icon([[LOCK]])]), icon(BARS.map((d, i) => [d, n.signal <= i * 25]))])),
+    networkRow('Other network…', state.networks.length ? '' : 'No networks found nearby', () => openJoin(null), []));
+  setError('list-error', failure());
+  show('list');
+}
+
+function openJoin(network) {
+  chosen = network;
+  $('join-title').textContent = network ? network.ssid : 'Other network';
+  $('join-hint').textContent = !network ? 'For a network that hides its name. Leave the password empty if it has none.'
+    : network.security === 'open' ? 'This network has no password.' : 'Enter the password of this network.';
+  $('ssid-field').hidden = !!network;
+  $('password-fields').hidden = !!network && network.security === 'open';
+  $('form').reset();
+  $('password').type = 'password';
+  setError('join-error');
+  show('join');
+  (network ? $('password') : $('ssid')).focus();
+  refresh();                    // Tells the service that the page is in use
+}
+
+async function refresh() {
+  try { state = (await api('/api/state')).data; } catch (e) { /* Keep what is shown */ }
+}
+
+// The access point is off while Stretch connects or scans. If it comes back, so does this page
+async function waitForReturn() {
+  for (;;) {
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    try {
+      const reply = await api('/api/state');
+      if (reply.ok && !reply.data.busy) {
+        state = reply.data;
+        return renderList();
+      }
+    } catch (e) { /* Still off */ }
+  }
+}
+
+function showProgress(title, connecting) {
+  $('progress-title').textContent = title;
+  $('progress-connect').hidden = !connecting;
+  $('progress-rescan').hidden = connecting;
+  for (const e of document.querySelectorAll('[data-ap]')) e.textContent = state.ap_ssid;
+  $('host').textContent = `${state.hostname}.local`;
+  show('progress');
+  waitForReturn();
+}
+
+$('form').onsubmit = async event => {
+  event.preventDefault();
+  const name = chosen ? chosen.ssid : $('ssid').value;
+  const body = {password: $('password').value};
+  if (chosen) body.id = chosen.id; else body.ssid = name;
+  $('connect').disabled = true;
+  setError('join-error');
+  try {
+    const reply = await api('/api/connect', body);
+    if (!reply.ok) return setError('join-error', reply.data.error);
+    $('target').textContent = name;
+    showProgress(`Connecting to ${name}`, true);
+  } catch (e) {
+    setError('join-error', `Could not reach Stretch. Check that this device is still on ${state.ap_ssid}.`);
+  } finally {
+    $('connect').disabled = false;
+  }
+};
+
+$('rescan').onclick = async () => {
+  try {
+    const reply = await api('/api/rescan', {});
+    if (reply.ok) showProgress('Scanning for networks', false);
+    else setError('list-error', reply.data.error);
+  } catch (e) {
+    setError('list-error', `Could not reach Stretch. Check that this device is still on ${state.ap_ssid}.`);
+  }
+};
+
+$('back').onclick = renderList;
+$('show').onchange = () => { $('password').type = $('show').checked ? 'text' : 'password'; };
+
+(async () => {
+  await refresh();
+  if (location.protocol !== 'https:') {
+    setError('welcome-error', failure());
+    show('welcome');
+  } else if (state.busy) showProgress('Stretch is busy', false); else renderList();
+})();
+</script>
+</body>
+</html>
