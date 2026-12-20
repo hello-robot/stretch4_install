@@ -153,6 +153,8 @@ CHIME_BIN="$ROOT/usr/local/bin/hello-ready-chime"
 CHIME_UNIT="$ROOT/etc/systemd/user/hello-ready-chime.service"
 CHIME_WANT="$ROOT/etc/systemd/user/default.target.wants/hello-ready-chime.service"
 CHIME_SRC="$REPO/factory/24.04/sounds"
+DC_UNIT="$ROOT/etc/systemd/user/hello-data-collector.service"
+DC_WANT="$ROOT/etc/systemd/user/default.target.wants/hello-data-collector.service"
 
 echo "fake root: $ROOT"
 echo
@@ -164,8 +166,9 @@ assert_out '^command ' "list names command"
 assert_out '^powerkey ' "list names powerkey"
 assert_out '^lidar-ptp ' "list names lidar-ptp"
 assert_out '^ready-chime ' "list names ready-chime"
+assert_out '^data-collector ' "list names data-collector"
 run "$SAS" --list --json
-assert_json "len(d['items']) == 4 and d['mode'] == 'list'" "list json has 4 items"
+assert_json "len(d['items']) == 5 and d['mode'] == 'list'" "list json has 5 items"
 
 # fresh system
 run "$SAS"
@@ -179,8 +182,8 @@ assert_out 'sudo stretch_apply_settings --apply' "fresh: tells the apply command
 run "$SAS" --check --json
 assert_rc 1 "fresh json check"
 assert_json "d['tool'] == 'stretch_apply_settings' and d['version'] == 1" "json tool and version"
-assert_json "[i['state'] for i in d['items']] == ['missing', 'missing', 'unmanaged', 'missing']" "json states $(json_states)"
-assert_json "d['summary'] == {'ok': 0, 'missing': 3, 'changed': 0, 'failed': 0, 'unmanaged': 1}" "json summary counts"
+assert_json "[i['state'] for i in d['items']] == ['missing', 'missing', 'unmanaged', 'missing', 'missing']" "json states $(json_states)"
+assert_json "d['summary'] == {'ok': 0, 'missing': 4, 'changed': 0, 'failed': 0, 'unmanaged': 1}" "json summary counts"
 assert_json "d['action'] == 'sudo stretch_apply_settings --apply' and d['root'] is True" "json action and root flag"
 assert_json "all(i['changed'] is False for i in d['items'])" "json nothing changed on check"
 
@@ -244,6 +247,11 @@ assert_true "chime enabled by a wants link" test -L "$CHIME_WANT"
 assert_true "chime wants link points at the unit" test "$(readlink "$CHIME_WANT")" = /etc/systemd/user/hello-ready-chime.service
 assert_call '^systemctl --user -M [a-z_-]+@ daemon-reload' "user manager reloaded for the chime unit"
 assert_true "log records ready-chime done" grep -q " ready-chime apply: done" "$LOG"
+assert_out '^data-collector +changed +hello-data-collector.service installed and enabled' "apply: data-collector changed"
+assert_true "collector unit runs the collector" grep -q "^ExecStart=%h/.local/bin/stretch_data_collector$" "$DC_UNIT"
+assert_true "collector unit on the low-power cores" grep -q "^CPUAffinity=12 13$" "$DC_UNIT"
+assert_true "collector unit at idle I/O" grep -q "^IOSchedulingClass=idle$" "$DC_UNIT"
+assert_true "collector wants link points at the unit" test "$(readlink "$DC_WANT")" = /etc/systemd/user/hello-data-collector.service
 
 # settled system
 run "$SAS"
@@ -253,7 +261,7 @@ assert_out '^powerkey +ok' "settled: powerkey ok"
 assert_out '^ready-chime +ok' "settled: ready-chime ok"
 assert_out 'Everything is in place' "settled: nothing to run"
 run "$SAS" --json
-assert_json "d['summary']['missing'] == 0 and d['summary']['ok'] == 3 and d['action'] is None" "settled json"
+assert_json "d['summary']['missing'] == 0 and d['summary']['ok'] == 4 and d['action'] is None" "settled json"
 
 calls_before="$(wc -l < "$CALLS")"
 run "$SAS" --apply --json
@@ -346,6 +354,11 @@ assert_no_file "$CHIME_WANT" "revert removed the chime wants link"
 run "$SAS" --only ready-chime
 assert_rc 1 "ready-chime missing after revert"
 assert_true "log records the chime revert" grep -q " ready-chime revert: done" "$LOG"
+
+run "$SAS" --revert data-collector
+assert_rc 0 "revert data-collector"
+assert_no_file "$DC_UNIT" "revert removed the collector unit"
+assert_no_file "$DC_WANT" "revert removed the collector wants link"
 
 run "$SAS" --revert lidar-ptp
 assert_rc 2 "revert on an item without revert"
