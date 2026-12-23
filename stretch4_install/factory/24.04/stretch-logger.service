@@ -1,0 +1,14 @@
+[Unit]
+Description=Stretch status logger
+After=stretch_body_server.service
+
+[Service]
+Environment=HELLO_FLEET_ID=__HELLO_FLEET_ID__
+ExecStart=%h/stretch_logger/bin/stretch-logger run --dir %h/stretch_logger/data --max-mb 153600
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

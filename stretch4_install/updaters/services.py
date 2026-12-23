@@ -37,6 +37,7 @@ GROUP_SYSTEM = 'System services'
 
 KEY_SERVER = 'stretch_body_server'
 KEY_TRAY = 'stretch_tray'
+KEY_LOGGER = 'stretch_logger'
 KEY_ZENOH = 'zenoh_router'
 KEY_PTP = 'lidar_ptp'
 KEY_POWER = 'power_config'
@@ -206,8 +207,8 @@ class ServicesUpdater(Updater):
     command = 'stretch_update_services'
     title = 'Services'
     description = ('Install and update the robot\'s background services: the Stretch Body Server daemon, the '
-                   'Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration. '
-                   'Services that are installed but not running are started.')
+                   'Stretch tray, Stretch logger, the ROS 2 zenoh router, lidar PTP time sync and the robot power '
+                   'configuration. Services that are installed but not running are started.')
 
     def __init__(self) -> None:
         """
@@ -221,6 +222,7 @@ class ServicesUpdater(Updater):
         self.home = os.path.expanduser('~')
         self.power_script = factory_os_dir() / 'stretch_power_config.sh'
         self.zenoh_script = factory_os_dir() / 'stretch_install_zenoh_router.sh'
+        self.logger_script = factory_os_dir() / 'stretch_install_logger.sh'
         self._power_firmware_ok = True
 
     def check(self) -> CheckResult:
@@ -237,9 +239,12 @@ class ServicesUpdater(Updater):
                                                          'stretch_body_server.service', 'stretch_body_server'))
             result.items.append(self._check_user_service(KEY_TRAY, 'Stretch tray', 'stretch_tray.service',
                                                          'stretch_tray'))
+            result.items.append(self._check_user_service(KEY_LOGGER, 'Stretch logger', 'stretch-logger.service',
+                                                         os.path.join(self.home, 'stretch_logger', 'bin',
+                                                                      'stretch-logger')))
         else:
             result.warnings.append("This user's systemd session can't be reached (e.g. running under sudo -u), "
-                                   'so the Stretch Body Server daemon and tray were not checked. '
+                                   'so the Stretch Body Server daemon, tray and logger were not checked. '
                                    'Log in as this user and run stretch_update_services.')
             result.complete = False
         result.items.append(self._check_zenoh())
@@ -261,6 +266,18 @@ class ServicesUpdater(Updater):
             The item.
         """
         item = UpdateItem(key=key, name=label, status=STATUS_OK, group=GROUP_USER)
+        if key == KEY_LOGGER:
+            if not os.path.isfile(tool):
+                item.status = STATUS_ERROR
+                item.installed = 'not installed'
+                item.detail = f'install a local binary with: bash {self.logger_script} /path/to/stretch-logger'
+                return item
+            if not os.path.isfile(f'/var/lib/systemd/linger/{self.user}'):
+                item.status = STATUS_UPDATE
+                item.action = 'Install'
+                item.detail = 'enable user services at boot (linger) with sudo'
+                item.needs_terminal = True
+                return item
         enabled, active = unit_state(unit, user=True)
         item.installed = f'{enabled}, {active}'
         if enabled == 'enabled':
@@ -272,7 +289,7 @@ class ServicesUpdater(Updater):
                 else:
                     mark_not_running(item, (unit,), active, user=True)
             return item
-        if shutil.which(tool) is None:
+        if key != KEY_LOGGER and shutil.which(tool) is None:
             item.status = STATUS_ERROR
             item.installed = 'not installed'
             item.detail = f'{tool} not found: install the Python packages first (stretch_update_python_packages)'
@@ -280,6 +297,7 @@ class ServicesUpdater(Updater):
         item.status = STATUS_MISSING
         item.installed = 'not installed'
         item.action = 'Install'
+        item.needs_terminal = key == KEY_LOGGER
         return item
 
     def _check_zenoh(self) -> UpdateItem:
@@ -438,7 +456,7 @@ class ServicesUpdater(Updater):
             The unit names.
         """
         return {KEY_SERVER: ('stretch_body_server.service',), KEY_TRAY: ('stretch_tray.service',),
-                KEY_ZENOH: (ZENOH_UNIT,), KEY_PTP: PTP_UNITS}[key]
+                KEY_LOGGER: ('stretch-logger.service',), KEY_ZENOH: (ZENOH_UNIT,), KEY_PTP: PTP_UNITS}[key]
 
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
@@ -453,6 +471,8 @@ class ServicesUpdater(Updater):
         notes = []
         if any(i.group == GROUP_SYSTEM for i in items):
             notes.append('System services are installed with sudo.')
+        if any(i.key == KEY_LOGGER and i.action == 'Install' for i in items):
+            notes.append('Enable user services at boot (linger): sudo loginctl enable-linger ' + self.user)
         if any(i.key == KEY_POWER for i in items):
             notes.append('Log out and back in afterwards to see the Robot Power Off menu.')
         stopped = [i.name for i in items if i.action == ACTION_START]
@@ -486,6 +506,8 @@ class ServicesUpdater(Updater):
                     ok = False
             elif item.key == KEY_TRAY:
                 ok &= run_command(['stretch_tray', '--install'], log)
+            elif item.key == KEY_LOGGER:
+                ok &= run_command(['bash', str(self.logger_script)], log, interactive=True)
             elif item.key == KEY_ZENOH:
                 ok &= run_command(['bash', str(self.zenoh_script)], log, interactive=True)
             elif item.key == KEY_PTP:
