@@ -1,6 +1,8 @@
 """Tests of stretch_update_services' zenoh, user service and power checks, with systemd replaced by fakes."""
 
+import os
 from pathlib import Path
+import subprocess
 from unittest import mock
 
 import pytest
@@ -158,6 +160,142 @@ def test_user_service(updater: ServicesUpdater, state: tuple[str, str], tool: bo
     assert (item.status, item.action) == (status, action)
     if action == services.ACTION_START:
         assert 'systemctl --user restart stretch_body_server.service' in item.detail
+
+
+def test_logger_install(updater: ServicesUpdater, tmp_path: Path) -> None:
+    """
+    Installing the logger copies its binary and unit, sets the robot id and starts it with linger.
+
+    Args:
+        updater: The updater fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    source = tmp_path / 'stretch-logger'
+    source.write_bytes(b'logger binary\n')
+    calls = tmp_path / 'calls'
+    env = {**os.environ, 'HOME': str(tmp_path), 'USER': 'robot', 'HELLO_FLEET_ID': 'stretch-test',
+           'BASH_FUNC_systemctl%%': '() { echo "systemctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_loginctl%%': '() { echo "loginctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_sudo%%': '() { echo "sudo $*" >> "$HOME/calls"; "$@"; }'}
+    result = subprocess.run(['bash', str(updater.logger_script), str(source)], env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    binary = tmp_path / 'stretch_logger' / 'bin' / 'stretch-logger'
+    assert binary.read_bytes() == source.read_bytes()
+    assert binary.stat().st_mode & 0o777 == 0o755
+    unit = tmp_path / '.config' / 'systemd' / 'user' / 'stretch-logger.service'
+    template = (updater.logger_script.parent / 'stretch-logger.service').read_text()
+    assert unit.read_text() == template.replace('__HELLO_FLEET_ID__', 'stretch-test')
+    assert (tmp_path / 'stretch_logger' / 'data').is_dir()
+    assert calls.read_text().splitlines() == [
+        'systemctl --user show-environment',
+        'sudo loginctl enable-linger robot',
+        'loginctl enable-linger robot',
+        'systemctl --user daemon-reload',
+        'systemctl --user enable stretch-logger.service',
+        'systemctl --user restart stretch-logger.service',
+    ]
+
+
+def test_logger_remove(updater: ServicesUpdater, tmp_path: Path) -> None:
+    """
+    Removing the logger stops the service and deletes its unit and binary while keeping its data.
+
+    Args:
+        updater: The updater fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    binary = tmp_path / 'stretch_logger' / 'bin' / 'stretch-logger'
+    unit = tmp_path / '.config' / 'systemd' / 'user' / 'stretch-logger.service'
+    data = tmp_path / 'stretch_logger' / 'data' / 'recording'
+    for path in (binary, unit, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('keep me')
+    env = {**os.environ, 'HOME': str(tmp_path), 'USER': 'robot', 'HELLO_FLEET_ID': '',
+           'BASH_FUNC_systemctl%%': '() { echo "systemctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_loginctl%%': '() { echo "loginctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_sudo%%': '() { echo "sudo $*" >> "$HOME/calls"; "$@"; }'}
+    result = subprocess.run(['bash', str(updater.logger_script), '--remove'], env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert not binary.exists()
+    assert not unit.exists()
+    assert data.read_text() == 'keep me'
+    assert (tmp_path / 'calls').read_text().splitlines() == [
+        'systemctl --user show-environment',
+        'systemctl --user disable --now stretch-logger.service',
+        'systemctl --user daemon-reload',
+    ]
+
+
+def test_logger_requires_fleet_id(updater: ServicesUpdater, tmp_path: Path) -> None:
+    """
+    An empty robot id in both the environment and configuration prevents installation.
+
+    Args:
+        updater: The updater fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    source = tmp_path / 'stretch-logger'
+    source.write_bytes(b'logger binary\n')
+    env = {**os.environ, 'HOME': str(tmp_path), 'USER': 'robot', 'HELLO_FLEET_ID': '',
+           'BASH_FUNC_systemctl%%': '() { echo "systemctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_loginctl%%': '() { echo "loginctl $*" >> "$HOME/calls"; }',
+           'BASH_FUNC_sudo%%': '() { echo "sudo $*" >> "$HOME/calls"; "$@"; }',
+           'BASH_FUNC_.%%': '() { test "$1" = /etc/hello-robot/hello-robot.conf; }'}
+    result = subprocess.run(['bash', str(updater.logger_script), str(source)], env=env,
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert 'HELLO_FLEET_ID is not set' in result.stderr
+    assert not (tmp_path / 'stretch_logger').exists()
+    assert not (tmp_path / '.config' / 'systemd' / 'user' / 'stretch-logger.service').exists()
+    assert (tmp_path / 'calls').read_text().splitlines() == ['systemctl --user show-environment']
+
+
+def test_logger_service(updater: ServicesUpdater, tmp_path: Path) -> None:
+    """
+    The services check includes the logger and requires its local binary, unit and linger.
+
+    Args:
+        updater: The updater fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    binary = str(tmp_path / 'stretch_logger' / 'bin' / 'stretch-logger')
+    linger = '/var/lib/systemd/linger/robot'
+    for files, state, status, action in [
+        ([], ('not-found', 'inactive'), STATUS_ERROR, ''),
+        ([binary, linger], ('not-found', 'inactive'), STATUS_MISSING, 'Install'),
+        ([binary, linger], ('enabled', 'active'), STATUS_OK, ''),
+        ([binary], ('enabled', 'active'), STATUS_UPDATE, 'Install'),
+    ]:
+        with mock.patch.object(services, 'user_manager_available', return_value=True), \
+                mock.patch.object(services, 'unit_state', return_value=state) as unit_state, \
+                mock.patch('os.path.isfile', side_effect=lambda path: path in files), \
+                mock.patch('shutil.which', return_value='/usr/bin/tool'), \
+                mock.patch.object(updater, '_check_zenoh'), \
+                mock.patch.object(updater, '_check_ptp'), \
+                mock.patch.object(updater, '_check_power', return_value=[]):
+            item = next(i for i in updater.check().items if i.key == services.KEY_LOGGER)
+        assert (item.status, item.action) == (status, action)
+        assert item.group == services.GROUP_USER
+        if action == 'Install':
+            assert item.needs_terminal
+        if status == STATUS_ERROR:
+            assert f'bash {updater.logger_script} /path/to/stretch-logger' in item.detail
+        if linger in files:
+            unit_state.assert_any_call('stretch-logger.service', user=True)
 
 
 @pytest.mark.parametrize('desktop, status', [(True, STATUS_UPDATE), (False, STATUS_INFO)])
