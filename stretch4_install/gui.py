@@ -59,6 +59,7 @@ CHIPS = {
     'python_packages': ('Py', '#3776ab'),
     'ros_workspace': ('ROS', '#22314e'),
     'services': ('svc', '#6e40c9'),
+    'system': ('sys', '#1b7c83'),
     'firmware': ('fw', '#bf8700'),
 }
 

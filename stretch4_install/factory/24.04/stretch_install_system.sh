@@ -84,7 +84,8 @@ echo "###########################################"
 echo "CONFIGURATION OF SYSTEM SETTINGS"
 echo "###########################################"
 echo "Raise UDP receive buffer limit for the Hesai lidar"
-echo 'net.core.rmem_max=262144000' | sudo tee /etc/sysctl.d/90-hesai.conf >> $REDIRECT_LOGFILE
+sudo cp "$SCRIPT_DIR/90-hesai.conf" /etc/sysctl.d/
+sudo chmod 644 /etc/sysctl.d/90-hesai.conf
 echo "Allow non-root users to bind ports 80 and above (for web teleop)"
 echo 'net.ipv4.ip_unprivileged_port_start=80' | sudo tee /etc/sysctl.d/90-unprivileged-ports.conf >> $REDIRECT_LOGFILE
 sudo sysctl --system >> $REDIRECT_LOGFILE

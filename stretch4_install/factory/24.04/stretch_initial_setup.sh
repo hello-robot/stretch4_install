@@ -105,7 +105,7 @@ echo "Setting up UDEV rules..."
 sudo sh -c "cp /etc/hello-robot/$HELLO_FLEET_ID/udev/*.rules /etc/udev/rules.d" #https://superuser.com/a/918334
 sudo udevadm control --reload
 
-echo "Allow powerprofilesctl and shutdown without password..."
+echo "Allow powerprofilesctl, shutdown and listing the firewall rules without password..."
 sudo cp $DIR/hello_sudoers /etc/sudoers.d/
 
 echo "Setting up startup scripts..."
