@@ -33,7 +33,7 @@ LIDAR_PTP_UDP_PORTS="319:320"
 # Open on all interfaces (Wi-Fi included)
 SSH_PORT="22"
 ZENOH_ROUTER_PORT="7447"            # ROS 2 rmw_zenoh router (rmw_zenohd)
-BODY_SERVER_ZMQ_PORTS="23114:23116" # Stretch Body Server admin/command/status. Only listen
+BODY_SERVER_ZMQ_PORTS="23114:23117" # Stretch Body Server admin/command/status/sensors. Only listen
                                     # when robot.server.enable_network_access is set.
 WEB_TELEOP_HTTP_PORT="80"
 WEB_TELEOP_HTTPS_PORT="443"
