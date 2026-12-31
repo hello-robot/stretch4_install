@@ -102,7 +102,8 @@ def body() -> types.SimpleNamespace:
 
     Returns:
         The fakes: calibration (boards with an encoder calibration YAML), arduino (whether
-        arduino-cli is set up), server (a Mock of server_power), and steps (FakeSteps).
+        arduino-cli is set up), server (a Mock of server_power), steps (FakeSteps), and
+        flash_binary (a Mock of flash_firmware_update).
     """
     FakeSteps.calls, FakeSteps.fail_step = [], None
     fakes = types.SimpleNamespace(calibration={'hello-motor-lift', 'hello-motor-arm'}, arduino=True,
@@ -112,6 +113,7 @@ def body() -> types.SimpleNamespace:
     utils = types.ModuleType('firmware_utils')
     utils.does_stepper_have_encoder_calibration_YAML = lambda d: d in fakes.calibration
     utils.check_arduino_cli_install = lambda no_prompts: fakes.arduino
+    utils.flash_firmware_update = fakes.flash_binary = mock.Mock(return_value=True)
     version = types.ModuleType('firmware_version')
     version.FirmwareVersion = lambda text: types.SimpleNamespace(to_string=lambda: text)
     updater = types.ModuleType('firmware_updater')
@@ -173,6 +175,49 @@ def test_flashes_in_order_then_restores_calibration(body: types.SimpleNamespace)
     body.server.stop_server_for_power_change.assert_called_once()
     body.server.resume_server.assert_called_once_with(True, assume_yes=True)
     restore.assert_called_once_with(REPO, 'develop')
+
+
+@pytest.mark.parametrize('ok', [True, False])
+def test_flashes_release_binaries(body: types.SimpleNamespace, ok: bool) -> None:
+    """
+    --binaries flashes the release binary of each board's version, with the same checks and
+    calibration restore; a failed flash stops there, and the server is started again either way.
+
+    Args:
+        body: The fake stretch4_body modules.
+        ok: Whether flashing works.
+
+    Returns:
+        None.
+    """
+    body.flash_binary.return_value = ok
+    with mock.patch.object(firmware_source.time, 'sleep'), \
+            mock.patch.object(firmware_source.os.path, 'realpath', side_effect=lambda p: p + '-port'):
+        status = firmware_source.main(['--binaries', 'hello-motor-lift=hello_stepper2.v0.1.7p8',
+                                       'hello-power-periph=hello_pimu2.v0.1.12p13'])
+    assert status == (0 if ok else 1)
+    calls = [c.args for c in body.flash_binary.call_args_list]
+    assert calls[0] == ('hello-power-periph', 'hello_pimu2.v0.1.12p13', '/dev/hello-power-periph-port', False)
+    assert len(calls) == (2 if ok else 1)
+    assert (('flash_stepper_calibration', 'hello-motor-lift') in body.steps.calls) == ok
+    body.server.resume_server.assert_called_once_with(True, assume_yes=True)
+
+
+@pytest.mark.parametrize('argv', [['hello-esp32'], ['--binaries', 'hello-esp32'], ['--binaries', 'nothing=v1'],
+                                  ['--repo', REPO, '--tag', TAG, 'hello-esp32=v1'],
+                                  ['--repo', REPO, '--tag', TAG, '--binaries', 'hello-esp32=v1']])
+def test_main_invalid_arguments(argv: list[str]) -> None:
+    """
+    Boards are given with a version for --binaries only, and one source of firmware is required.
+
+    Args:
+        argv: The arguments.
+
+    Returns:
+        None.
+    """
+    with pytest.raises(SystemExit):
+        firmware_source.main(argv)
 
 
 def test_missing_calibration_flashes_nothing(body: types.SimpleNamespace) -> None:

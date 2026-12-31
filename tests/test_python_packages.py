@@ -7,7 +7,7 @@ from unittest import mock
 
 import pytest
 
-from stretch4_install.updaters import gitutil, python_packages
+from stretch4_install.updaters import gitutil, python_packages, tag_undo
 from stretch4_install.updaters.base import (
     EXIT_FAILED,
     EXIT_UPDATES,
@@ -878,6 +878,143 @@ def test_tag_ignores_a_fork_in_repos(tmp_path: Path) -> None:
         assert updater.apply([items[URDF]], print)
     assert '--force-reinstall' in run.call_args_list[0].args[0] and not any(
         '-e' in c.args[0] for c in run.call_args_list)
+
+
+def run_undo(updater: PythonPackagesUpdater, installed: dict[str, tuple[str, str, str | None]], pip_ok: bool = True):
+    """
+    Check with --undo_tag and restore everything it offers, running git for real.
+
+    Args:
+        updater: An updater for the same folders as the one that installed the release.
+        installed: The installed packages, as installed_packages() returns them.
+        pip_ok: Whether pip succeeds.
+
+    Returns:
+        A tuple of the items found by key, what apply() returned (None if there was nothing to
+        restore), and pip's arguments.
+    """
+    updater.tag, updater.undo_tag = None, True
+    run = run_git_only(pip_ok)
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'run_command', run), \
+            mock.patch.object(tag_undo, 'run_command', run):
+        result = updater.check()
+        ok = updater.apply(result.pending(), print) if result.pending() else None
+    return ({i.key: i for i in result.items}, ok,
+            [c.args[0][4:] for c in run.call_args_list if c.args[0][0] == sys.executable])
+
+
+def install_tag(tmp_path: Path, installed: dict[str, tuple[str, str, str | None]], shas: dict[str, str],
+                pip_ok: bool = True) -> PythonPackagesUpdater:
+    """
+    Install release TAG from the clones made by make_clone(), running git for real.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+        installed: The installed packages, as installed_packages() returns them.
+        shas: The commit the tag points at per repo name.
+        pip_ok: Whether pip succeeds, which the install's result has to match.
+
+    Returns:
+        The updater.
+    """
+    updater, items = run_clone_tag_check(tmp_path, installed, shas)
+    chosen = [items[p] for p in installed]
+    with mock.patch.object(python_packages, 'run_command', run_git_only(pip_ok)):
+        assert updater.apply(chosen, print) == pip_ok
+    return updater
+
+
+def test_undo_tag_returns_clones_and_reinstalls_them(tmp_path: Path) -> None:
+    """
+    --undo_tag checks out the branch, or the commit of a detached HEAD, each clone was on before
+    the release, and reinstalls both from their clones. After that there is nothing left to undo.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, urdf_sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    tray, tray_sha = make_clone(tmp_path, 'stretch4_tray', TRAY)
+    git(urdf, 'checkout', '-q', '-b', 'feature/mine')
+    git(tray, 'checkout', '-q', '--detach')
+    before = git(tray, 'rev-parse', 'HEAD')
+    installed = {URDF: (URDF, '2026.1.1', str(urdf)), TRAY: (TRAY, '2026.1.1', str(tray))}
+    updater = install_tag(tmp_path, installed, {'stretch4_urdf': urdf_sha, 'stretch4_tray': tray_sha})
+    assert git(urdf, 'rev-parse', 'HEAD') == urdf_sha and git(tray, 'rev-parse', 'HEAD') == tray_sha
+
+    items, ok, pip = run_undo(updater, installed)
+    assert ok
+    assert (items[URDF].action, items[URDF].available) == ('Restore', 'feature/mine')
+    assert items[TRAY].available == before[:7]
+    assert git(urdf, 'rev-parse', '--abbrev-ref', 'HEAD') == 'feature/mine'
+    assert git(tray, 'rev-parse', 'HEAD') == before
+    assert pip == [['-e', str(urdf), '-e', str(tray)]]
+    assert run_undo(updater, installed) == ({}, None, [])
+
+
+def test_undo_tag_retries_a_failed_reinstall(tmp_path: Path) -> None:
+    """
+    When pip fails after the clone was returned, undoing again reinstalls the package.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    installed = {URDF: (URDF, '2026.1.1', str(urdf))}
+    updater = install_tag(tmp_path, installed, {'stretch4_urdf': sha})
+    assert run_undo(updater, installed, pip_ok=False)[1] is False
+    assert git(urdf, 'rev-parse', '--abbrev-ref', 'HEAD') == 'main'
+    items, ok, pip = run_undo(updater, installed)
+    assert ok and 'already back on main' in items[URDF].detail and pip == [['-e', str(urdf)]]
+
+
+def test_failed_tag_install_leaves_nothing_to_undo(tmp_path: Path) -> None:
+    """
+    A release whose install failed already returned its clones, so --undo_tag has nothing to do.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    installed = {URDF: (URDF, '2026.1.1', str(urdf))}
+    updater = install_tag(tmp_path, installed, {'stretch4_urdf': sha}, pip_ok=False)
+    assert run_undo(updater, installed) == ({}, None, [])
+
+
+def test_updating_to_the_latest_ends_the_undo(tmp_path: Path) -> None:
+    """
+    Once a normal update has moved a clone off the release, --undo_tag no longer offers it.
+
+    Args:
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    urdf, sha = make_clone(tmp_path, 'stretch4_urdf', URDF)
+    installed = {URDF: (URDF, '2026.1.1', str(urdf))}
+    updater = install_tag(tmp_path, installed, {'stretch4_urdf': sha})
+    updater.tag = None
+    with mock.patch.object(python_packages, 'installed_packages', return_value=installed), \
+            mock.patch.object(python_packages, 'installed_git_revisions', return_value={}), \
+            mock.patch.object(python_packages, 'github_repos', return_value=[]), \
+            mock.patch.object(python_packages, 'pypi_info', return_value={'version': '2026.1.1', 'summary': ''}), \
+            mock.patch.object(python_packages, 'run_command', run_git_only()):
+        item = next(i for i in updater.check().items if i.name == URDF)
+        assert item.action == 'Switch'
+        assert updater.apply([item], print)
+    assert git(urdf, 'rev-parse', '--abbrev-ref', 'HEAD') == 'main'
+    assert run_undo(updater, installed) == ({}, None, [])
 
 
 def test_after_update_commands_are_offered_and_run(tmp_path: Path) -> None:
