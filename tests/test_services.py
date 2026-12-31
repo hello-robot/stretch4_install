@@ -196,6 +196,76 @@ def test_ptp_not_running(updater: ServicesUpdater) -> None:
     assert 'failed/inactive' in item.detail
 
 
+def check_wifi_setup(updater: ServicesUpdater, tmp_path: Path, enabled: str = 'enabled',
+                     active: str = 'active') -> UpdateItem:
+    """
+    Run the Wi-Fi setup check against files installed in a temporary folder.
+
+    Args:
+        updater: The updater.
+        tmp_path: The folder, holding the files by name.
+        enabled: What systemctl is-enabled reports.
+        active: What systemctl is-active reports.
+
+    Returns:
+        The Wi-Fi setup item.
+    """
+    files = {name: str(tmp_path / Path(name).name) for name in services.WIFI_SETUP_FILES}
+    with mock.patch.object(services, 'WIFI_SETUP_FILES', files), \
+            mock.patch.object(services, 'unit_state', return_value=(enabled, active)):
+        return updater._check_wifi_setup()
+
+
+def test_wifi_setup(updater: ServicesUpdater, tmp_path: Path) -> None:
+    """
+    The Wi-Fi setup service is installed when missing, reinstalled when any file differs, started when
+    stopped, and left alone when the user disabled it.
+
+    Args:
+        updater: The updater fixture.
+        tmp_path: Pytest's temporary directory.
+
+    Returns:
+        None.
+    """
+    item = check_wifi_setup(updater, tmp_path)
+    assert (item.status, item.action) == (STATUS_MISSING, 'Install')
+
+    for name in services.WIFI_SETUP_FILES:
+        (tmp_path / Path(name).name).write_bytes((services.factory_os_dir() / name).read_bytes())
+    assert check_wifi_setup(updater, tmp_path).status == STATUS_OK
+    item = check_wifi_setup(updater, tmp_path, active='failed')
+    assert (item.status, item.action) == (STATUS_UPDATE, services.ACTION_START)
+
+    (tmp_path / 'index.html').write_text('old')
+    item = check_wifi_setup(updater, tmp_path)
+    assert (item.status, item.action) == (STATUS_UPDATE, 'Install')
+    item = check_wifi_setup(updater, tmp_path, enabled='disabled', active='inactive')
+    assert (item.status, item.action) == (STATUS_INFO, '')
+
+
+def test_wifi_setup_install_path(updater: ServicesUpdater) -> None:
+    """
+    The install script installs every file the check compares, to the same folder, and is what Install runs.
+
+    Args:
+        updater: The updater fixture.
+
+    Returns:
+        None.
+    """
+    script = updater.wifi_setup_script.read_text()
+    assert 'LIB_DIR=/usr/local/lib/stretch-wifi-setup\n' in script
+    for name in ('stretch_wifi_setup.py', 'index.html'):
+        assert f'$SCRIPT_DIR/wifi_setup/{name}' in script
+    item = UpdateItem(key=services.KEY_WIFI_SETUP, name='Wi-Fi setup access point', status=STATUS_MISSING,
+                      group=services.GROUP_SYSTEM, action='Install')
+    assert any('broadcast' in note for note in updater.install_notes([item]))
+    with mock.patch.object(services, 'run_command', return_value=True) as run:
+        assert updater.apply([item], mock.Mock())
+    assert run.call_args.args[0] == ['bash', str(updater.wifi_setup_script)]
+
+
 def test_start_not_running(updater: ServicesUpdater) -> None:
     """
     Installing a not-running service starts its units instead of reinstalling it, and says so first.

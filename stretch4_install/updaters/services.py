@@ -28,6 +28,13 @@ MIN_POWER_FIRMWARE = 'hello_pimu2_v0.1.38p13'
 ZENOH_UNIT = 'stretch-ros2-zenoh-router.service'
 ZENOH_UNIT_PATH = f'/etc/systemd/system/{ZENOH_UNIT}'
 PTP_UNITS = ('lidar-ptp4l.service', 'lidar-phc2sys.service')
+WIFI_SETUP_UNIT = 'stretch-wifi-setup.service'
+# What stretch_install_wifi_setup.sh installs: file in factory/<release> -> installed path
+WIFI_SETUP_FILES = {
+    WIFI_SETUP_UNIT: f'/etc/systemd/system/{WIFI_SETUP_UNIT}',
+    'wifi_setup/stretch_wifi_setup.py': '/usr/local/lib/stretch-wifi-setup/stretch_wifi_setup.py',
+    'wifi_setup/index.html': '/usr/local/lib/stretch-wifi-setup/index.html',
+}
 
 # Exit codes of stretch_power_config.sh --status
 POWER_APPLIED, POWER_NOT_APPLIED, POWER_OUTDATED = 0, 3, 4
@@ -39,6 +46,7 @@ KEY_SERVER = 'stretch_body_server'
 KEY_TRAY = 'stretch_tray'
 KEY_ZENOH = 'zenoh_router'
 KEY_PTP = 'lidar_ptp'
+KEY_WIFI_SETUP = 'wifi_setup'
 KEY_POWER = 'power_config'
 KEY_POWER_FIRMWARE = 'power_firmware'
 
@@ -199,6 +207,24 @@ def render_zenoh_unit(user: str, home: str) -> str:
     return template.replace('__USER__', user).replace('__USER_HOME__', home)
 
 
+def _same_content(a: str | os.PathLike, b: str | os.PathLike) -> bool:
+    """
+    Compare two files.
+
+    Args:
+        a: Path of one file.
+        b: Path of the other.
+
+    Returns:
+        True if both can be read and hold the same bytes.
+    """
+    try:
+        with open(a, 'rb') as file_a, open(b, 'rb') as file_b:
+            return file_a.read() == file_b.read()
+    except OSError:
+        return False
+
+
 class ServicesUpdater(Updater):
     """Installs the robot's background services and power configuration, and starts stopped services."""
 
@@ -206,7 +232,8 @@ class ServicesUpdater(Updater):
     command = 'stretch_update_services'
     title = 'Services'
     description = ('Install and update the robot\'s background services: the Stretch Body Server daemon, the '
-                   'Stretch tray, the ROS 2 zenoh router, lidar PTP time sync and the robot power configuration. '
+                   'Stretch tray, the ROS 2 zenoh router, lidar PTP time sync, the Wi-Fi setup access point and the '
+                   'robot power configuration. '
                    'Services that are installed but not running are started.')
 
     def __init__(self) -> None:
@@ -221,6 +248,7 @@ class ServicesUpdater(Updater):
         self.home = os.path.expanduser('~')
         self.power_script = factory_os_dir() / 'stretch_power_config.sh'
         self.zenoh_script = factory_os_dir() / 'stretch_install_zenoh_router.sh'
+        self.wifi_setup_script = factory_os_dir() / 'stretch_install_wifi_setup.sh'
         self._power_firmware_ok = True
 
     def check(self) -> CheckResult:
@@ -244,6 +272,7 @@ class ServicesUpdater(Updater):
             result.complete = False
         result.items.append(self._check_zenoh())
         result.items.append(self._check_ptp())
+        result.items.append(self._check_wifi_setup())
         result.items.extend(self._check_power(result))
         return result
 
@@ -354,6 +383,31 @@ class ServicesUpdater(Updater):
         item.action = 'Install'
         return item
 
+    def _check_wifi_setup(self) -> UpdateItem:
+        """
+        Check the Wi-Fi setup service is installed and current. Disabling it is the user's choice, so
+        a disabled one is only reported.
+
+        Returns:
+            The item.
+        """
+        item = UpdateItem(key=KEY_WIFI_SETUP, name='Wi-Fi setup access point', status=STATUS_OK, group=GROUP_SYSTEM,
+                          needs_terminal=True)
+        if not os.path.exists(WIFI_SETUP_FILES[WIFI_SETUP_UNIT]):
+            item.status, item.installed, item.action = STATUS_MISSING, 'not installed', 'Install'
+            return item
+        enabled, active = unit_state(WIFI_SETUP_UNIT)
+        item.installed = f'{enabled}, {active}'
+        if enabled != 'enabled':
+            item.status = STATUS_INFO
+            item.detail = f'turned off: turn it on with sudo systemctl enable --now {WIFI_SETUP_UNIT}'
+        elif not all(_same_content(factory_os_dir() / name, path) for name, path in WIFI_SETUP_FILES.items()):
+            item.status, item.action = STATUS_UPDATE, 'Install'
+            item.detail = 'installed files differ from the current version'
+        elif active != 'active':
+            mark_not_running(item, (WIFI_SETUP_UNIT,), active)
+        return item
+
     def _check_power(self, result: CheckResult) -> list[UpdateItem]:
         """
         Check the robot power configuration, and that the power board firmware supports it.
@@ -438,7 +492,7 @@ class ServicesUpdater(Updater):
             The unit names.
         """
         return {KEY_SERVER: ('stretch_body_server.service',), KEY_TRAY: ('stretch_tray.service',),
-                KEY_ZENOH: (ZENOH_UNIT,), KEY_PTP: PTP_UNITS}[key]
+                KEY_ZENOH: (ZENOH_UNIT,), KEY_PTP: PTP_UNITS, KEY_WIFI_SETUP: (WIFI_SETUP_UNIT,)}[key]
 
     def install_notes(self, items: list[UpdateItem]) -> list[str]:
         """
@@ -455,6 +509,8 @@ class ServicesUpdater(Updater):
             notes.append('System services are installed with sudo.')
         if any(i.key == KEY_POWER for i in items):
             notes.append('Log out and back in afterwards to see the Robot Power Off menu.')
+        if any(i.key == KEY_WIFI_SETUP and i.action == 'Install' for i in items):
+            notes.append('Stretch will broadcast a Wi-Fi access point for setup whenever it has no Wi-Fi connection.')
         stopped = [i.name for i in items if i.action == ACTION_START]
         if stopped:
             notes.append(f'Installed but not running, so they will be started: {", ".join(stopped)}.')
@@ -490,6 +546,8 @@ class ServicesUpdater(Updater):
                 ok &= run_command(['bash', str(self.zenoh_script)], log, interactive=True)
             elif item.key == KEY_PTP:
                 ok &= run_command(['REx_ptp_manager', '--install', '--yes'], log, interactive=True)
+            elif item.key == KEY_WIFI_SETUP:
+                ok &= run_command(['bash', str(self.wifi_setup_script)], log, interactive=True)
             elif item.key == KEY_POWER:
                 if not self._power_firmware_ok:
                     log(f'Not applying the power configuration: the power board firmware is older than '

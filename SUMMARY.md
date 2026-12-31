@@ -4,6 +4,7 @@
 * [docs](docs/README.md)
   * [Adding a New User](docs/add_new_user.md)
   * [Configuring the BIOS](docs/configure_BIOS.md)
+  * [Connecting Stretch to Wi-Fi from a Phone](docs/wifi_setup.md)
   * [Contributing to Stretch Install](docs/contributing.md)
   * [Ubuntu 24.04 Installation](docs/install_ubuntu_24.04.md)
   * [Upgrading your Operating System](docs/robot_install.md)

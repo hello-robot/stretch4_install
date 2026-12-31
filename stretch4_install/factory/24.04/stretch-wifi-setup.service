@@ -1,0 +1,24 @@
+[Unit]
+Description=Stretch Wi-Fi setup (access point and setup page while there is no Wi-Fi connection)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/stretch-wifi-setup/stretch_wifi_setup.py
+Restart=on-failure
+RestartSec=5
+# The configuration is invalid: restarting won't help
+RestartPreventExitStatus=2
+# Only signal the service itself, which then stops the access point
+KillMode=mixed
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=full
+ReadWritePaths=/etc/NetworkManager/system-connections
+
+[Install]
+WantedBy=multi-user.target
