@@ -102,13 +102,17 @@ def body() -> types.SimpleNamespace:
 
     Returns:
         The fakes: calibration (boards with an encoder calibration YAML), arduino (whether
-        arduino-cli is set up), server (a Mock of server_power), steps (FakeSteps), and
-        flash_binary (a Mock of flash_firmware_update).
+        arduino-cli is set up), server (a Mock of server_power), steps (FakeSteps),
+        flash_binary (a Mock of flash_firmware_update), missing (boards whose /dev port is
+        absent), and events (the transport locks released and the server resumes, in order).
     """
     FakeSteps.calls, FakeSteps.fail_step = [], None
     fakes = types.SimpleNamespace(calibration={'hello-motor-lift', 'hello-motor-arm'}, arduino=True,
-                                  server=mock.Mock(), steps=FakeSteps)
+                                  server=mock.Mock(), steps=FakeSteps, missing=set(), events=[])
     fakes.server.stop_server_for_power_change.return_value = (True, True)
+    fakes.server.resume_server.side_effect = lambda *a, **k: fakes.events.append('resume_server')
+    hello_utils = types.ModuleType('hello_utils')
+    hello_utils.free_transport_filelock = lambda d: fakes.events.append(('free', d))
 
     utils = types.ModuleType('firmware_utils')
     utils.does_stepper_have_encoder_calibration_YAML = lambda d: d in fakes.calibration
@@ -124,11 +128,14 @@ def body() -> types.SimpleNamespace:
                'stretch4_body.core.factory.firmware_utils': utils,
                'stretch4_body.core.factory.firmware_version': version,
                'stretch4_body.core.factory.firmware_updater': updater,
+               'stretch4_body.core.hello_utils': hello_utils,
                'stretch4_body.utils': types.ModuleType('stretch4_body.utils'),
                'stretch4_body.utils.server_power': fakes.server}
     modules['stretch4_body.core.factory'].firmware_utils = utils
+    modules['stretch4_body.core'].hello_utils = hello_utils
     modules['stretch4_body.utils'].server_power = fakes.server
-    with mock.patch.dict(sys.modules, modules):
+    with mock.patch.dict(sys.modules, modules), \
+            mock.patch.object(firmware_source, 'port_present', side_effect=lambda d: d not in fakes.missing):
         yield fakes
 
 
@@ -154,8 +161,8 @@ def flash(devices: list[str], upload_status: int = 0, checkout: str | None = 'de
 
 def test_flashes_in_order_then_restores_calibration(body: types.SimpleNamespace) -> None:
     """
-    Boards are flashed in REx_firmware_updater's order with compile_and_upload.py, each followed by
-    the post-flash checks and calibration restore, with the server stopped once and started again.
+    Boards are flashed with compile_and_upload.py, the power board last, each followed by the
+    post-flash checks and calibration restore, with the server stopped once and started again.
 
     Args:
         body: The fake stretch4_body modules.
@@ -166,12 +173,12 @@ def test_flashes_in_order_then_restores_calibration(body: types.SimpleNamespace)
     ok, call, restore = flash(['hello-motor-lift', 'hello-power-periph'])
     assert ok
     assert [c.args[0] for c in call.call_args_list] == [
-        [sys.executable, 'compile_and_upload.py', 'hello_pimu2', '/dev/hello-power-periph'],
-        [sys.executable, 'compile_and_upload.py', 'hello_stepper2', '/dev/hello-motor-lift']]
+        [sys.executable, 'compile_and_upload.py', 'hello_stepper2', '/dev/hello-motor-lift'],
+        [sys.executable, 'compile_and_upload.py', 'hello_pimu2', '/dev/hello-power-periph']]
     assert all(c.kwargs['cwd'] == REPO for c in call.call_args_list)
     steps = ['extract_stepper_type', 'wait_on_return_to_bus', 'verify_establish_comms', 'verify_firmware_version',
              'flash_stepper_calibration', 'wait_on_return_to_bus']
-    assert body.steps.calls == [(s, 'hello-power-periph') for s in steps] + [(s, 'hello-motor-lift') for s in steps]
+    assert body.steps.calls == [(s, 'hello-motor-lift') for s in steps] + [(s, 'hello-power-periph') for s in steps]
     body.server.stop_server_for_power_change.assert_called_once()
     body.server.resume_server.assert_called_once_with(True, assume_yes=True)
     restore.assert_called_once_with(REPO, 'develop')
@@ -197,9 +204,9 @@ def test_flashes_release_binaries(body: types.SimpleNamespace, ok: bool) -> None
                                        'hello-power-periph=hello_pimu2.v0.1.12p13'])
     assert status == (0 if ok else 1)
     calls = [c.args for c in body.flash_binary.call_args_list]
-    assert calls[0] == ('hello-power-periph', 'hello_pimu2.v0.1.12p13', '/dev/hello-power-periph-port', False)
+    assert calls[0] == ('hello-motor-lift', 'hello_stepper2.v0.1.7p8', '/dev/hello-motor-lift-port', False)
     assert len(calls) == (2 if ok else 1)
-    assert (('flash_stepper_calibration', 'hello-motor-lift') in body.steps.calls) == ok
+    assert (('verify_establish_comms', 'hello-power-periph') in body.steps.calls) == ok
     body.server.resume_server.assert_called_once_with(True, assume_yes=True)
 
 
@@ -257,8 +264,58 @@ def test_failure_stops_and_restarts_the_server(body: types.SimpleNamespace, uplo
     ok, call, restore = flash(['hello-motor-lift', 'hello-power-periph'], upload_status=upload_status)
     assert not ok
     assert call.call_count == 1
-    assert ('flash_stepper_calibration', 'hello-power-periph') not in body.steps.calls
+    assert ('extract_stepper_type', 'hello-power-periph') not in body.steps.calls
     body.server.resume_server.assert_called_once_with(True, assume_yes=True)
+    restore.assert_called_once_with(REPO, 'develop')
+
+
+def test_power_board_is_flashed_last() -> None:
+    """
+    The power board is flashed after every other board, since its reboot drops them off USB.
+
+    Returns:
+        None.
+    """
+    assert firmware_source.FLASH_ORDER[-1] == 'hello-power-periph'
+    assert sorted(firmware_source.FLASH_ORDER) == sorted(firmware_source.DEVICES)
+
+
+def test_waits_for_a_port_that_appears_late(body: types.SimpleNamespace) -> None:
+    """
+    A board whose port is missing when its turn comes is flashed once the port appears.
+
+    Args:
+        body: The fake stretch4_body modules.
+
+    Returns:
+        None.
+    """
+    checks = iter([False, False, True])
+    with mock.patch.object(firmware_source, 'port_present', side_effect=lambda d: next(checks)):
+        ok, call, _ = flash(['hello-motor-lift'])
+    assert ok
+    assert call.call_count == 1
+
+
+def test_missing_port_is_not_flashed_and_locks_are_released(body: types.SimpleNamespace) -> None:
+    """
+    A board whose port doesn't appear within the timeout is not opened or flashed, and every
+    transport lock is released before the server is started again.
+
+    Args:
+        body: The fake stretch4_body modules.
+
+    Returns:
+        None.
+    """
+    body.missing = {'hello-motor-lift'}
+    clock = iter(range(0, 1000, 5))
+    with mock.patch.object(firmware_source.time, 'monotonic', side_effect=lambda: next(clock)):
+        ok, call, restore = flash(['hello-motor-lift', 'hello-power-periph'])
+    assert not ok
+    call.assert_not_called()
+    assert body.steps.calls == []
+    assert body.events == [('free', d) for d in firmware_source.DEVICES] + ['resume_server']
     restore.assert_called_once_with(REPO, 'develop')
 
 
