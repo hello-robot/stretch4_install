@@ -12,6 +12,10 @@ calibration and stepper type written back to flash. The stretch_body_server is s
 while flashing and started again afterwards, and the clone is returned to the branch or
 commit it was on.
 
+The power board (pimu2) is flashed last, as REx_firmware_updater does: while it reboots,
+the other boards drop off USB for a moment. Before each board is flashed, its /dev/hello-*
+port is waited for.
+
 stretch_update_firmware --undo_tag flashes release binaries of given versions instead, with
 the same checks. REx_firmware_updater can't be used for it: --install_version asks which
 version to flash.
@@ -33,6 +37,13 @@ from stretch4_install.updaters import gitutil
 from stretch4_install.updaters.firmware import BODY_MISSING, DEVICES, SKETCHES, source_firmware_version
 
 STEPPER_SKETCH = 'hello_stepper2'
+
+# Flashing the power board drops the other boards off USB while it reboots, so it goes last
+POWER_BOARD = 'hello-power-periph'
+FLASH_ORDER = [d for d in DEVICES if d != POWER_BOARD] + [POWER_BOARD]
+
+# How long a board's /dev/hello-* port may take to appear before it is flashed
+PORT_TIMEOUT_S = 30.0
 
 
 def checkout_tag(repo: str, tag: str) -> str | None:
@@ -106,6 +117,65 @@ def post_flash_steps(targets: dict[str, Any]) -> Any:
     return steps
 
 
+def port_present(device: str) -> bool:
+    """
+    Whether a board's serial port is on the bus.
+
+    Args:
+        device: The board, e.g. 'hello-motor-arm'.
+
+    Returns:
+        True if /dev/<device> exists.
+    """
+    return os.path.exists(f'/dev/{device}')
+
+
+def wait_for_port(device: str, timeout: float = PORT_TIMEOUT_S) -> bool:
+    """
+    Wait for a board's serial port to appear, e.g. after another board's flash dropped it off USB.
+
+    Args:
+        device: The board.
+        timeout: How long to wait, in seconds.
+
+    Returns:
+        True if /dev/<device> exists within the timeout; otherwise the reason is printed.
+    """
+    if port_present(device):
+        return True
+    print(f'Waiting up to {timeout:.0f} s for /dev/{device} to appear...')
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        if port_present(device):
+            return True
+    print(f'/dev/{device} did not appear within {timeout:.0f} s, so {device} was not flashed.')
+    return False
+
+
+def release_transport_locks() -> None:
+    """
+    Release the transport locks this process holds on the boards, for the server to open them.
+
+    stretch4_body takes a board's lock before opening its port, and releases it only when a
+    board that opened is stopped: a board whose port was missing (e.g. a stepper read while
+    off USB) keeps its lock until this process exits.
+
+    Returns:
+        None.
+    """
+    try:
+        from stretch4_body.core import hello_utils
+        free = getattr(hello_utils, 'free_transport_filelock', None)
+        if free is None:
+            return
+        for device in DEVICES:
+            free(device)
+    except Exception as e:
+        print(f"Could not release the boards' transport locks ({e}): if the stretch_body_server does not "
+              'start, run stretch_body_server --restart.')
+
+
 def flash_board(device: str, steps: Any, upload: Callable[[str], bool]) -> bool:
     """
     Upload and verify one board, in the order REx_firmware_updater uses.
@@ -116,8 +186,8 @@ def flash_board(device: str, steps: Any, upload: Callable[[str], bool]) -> bool:
         upload: Uploads the new firmware to the board it is given; returns whether it did.
 
     Returns:
-        True if the board flashed, came back at the target version and, for a stepper,
-        got its calibration back.
+        True if the board's port appeared, and it flashed, came back at the target version
+        and, for a stepper, got its calibration back.
     """
     if device == 'hello-esp32':
         # A stale udev rule (wrong serial) keeps /dev/hello-esp32 from appearing: re-pin it to
@@ -125,6 +195,9 @@ def flash_board(device: str, steps: Any, upload: Callable[[str], bool]) -> bool:
         from stretch4_body.core.factory import hello_device_utils as hdu
         if hasattr(hdu, 'ensure_esp32_udev'):
             hdu.ensure_esp32_udev(timeout=5.0)
+    # Before anything opens the port: stretch4_body keeps the lock of a board it fails to open
+    if not wait_for_port(device):
+        return False
     # Read before flashing: flash_stepper_calibration() writes it back
     steps.stepper_type = None
     steps.extract_stepper_type(device)
@@ -190,6 +263,8 @@ def flash_boards(targets: dict[str, Any], source: str, upload: Callable[[str], b
                 print(f'{device} did not flash and verify. Power cycle the robot and try again.')
                 return False
     finally:
+        # The server can't open a board while this process holds its lock
+        release_transport_locks()
         server_power.resume_server(was_running, assume_yes=True)
     return True
 
@@ -211,7 +286,7 @@ def flash_binaries(versions: dict[str, str]) -> bool:
     def upload(device: str) -> bool:
         return fwu.flash_firmware_update(device, versions[device], os.path.realpath(f'/dev/{device}'), False)
 
-    devices = [d for d in DEVICES if d in versions]  # REx_firmware_updater's order
+    devices = [d for d in FLASH_ORDER if d in versions]
     if not ready_to_flash(devices):
         return False
     if not flash_boards({d: FirmwareVersion(versions[d]) for d in devices}, 'from its release binary', upload):
@@ -241,7 +316,7 @@ def flash_from_tag(repo: str, tag: str, devices: list[str]) -> bool:
         return subprocess.call([sys.executable, 'compile_and_upload.py', SKETCHES[device], f'/dev/{device}'],
                                cwd=repo) == 0
 
-    devices = [d for d in DEVICES if d in devices]  # REx_firmware_updater's order
+    devices = [d for d in FLASH_ORDER if d in devices]
     if not ready_to_flash(devices):
         return False
 
